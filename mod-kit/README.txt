@@ -8,14 +8,17 @@ What it does
   Enemies (TEST): the roaming orcs, wargs and prisoners are the HOST's. The friend's game spawns none
   of its own and shows the host's near either player, moving where they move; when the host kills
   one it disappears for the friend too.
-  When the FRIEND kills one of those orcs, the host's game kills the real orc too (TEST; it may die
-  with an explosion-like reaction on the host's screen). During the friend's executions and stealth
-  kills the victim is left free to play its part.
-  Not shared yet: hits that do not kill (staggers, health), orcs ignore the friend, orcs the host
-  kills vanish for the friend instead of falling, captains / story / Nemesis are separate.
+  Hits (TEST): every hit either player lands on one of those enemies is replayed on the other
+  player's copy of it with the game's own damage code, so staggers, health and deaths match and
+  killed orcs fall on both screens. If the friend's kill still gets ahead of the host, the host's
+  game kills the real orc too (it may die with an explosion-like reaction). During the friend's
+  executions and stealth kills the victim is left free to play its part.
+  If the host leaves (nothing from the host for 90 seconds), the friend's game brings back its own
+  enemies for the rest of that session.
+  Not shared yet: orcs only notice and attack the host's Talion, captains / story / Nemesis are separate.
   The friend's first sheathe of a session may show the sword just disappear; after you have sheathed
   once yourself, theirs plays the full animation.
-  Expect bugs; quitting the game may crash (harmless).
+  Expect bugs.
 
 Saves, settings and language
   Playing alone or HOSTING: the game uses your normal save, exactly as without the mod; your progress
