@@ -578,7 +578,7 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         auto hit = (LONG_PTR (*)(int, void*, void*, void*, int))GetProcAddress(g, "SomGuardTest_Hit");
         if (!hit) return 600;
         #pragma pack(push, 1)
-        struct M { char m[4]; unsigned seq, id; BYTE b6, b7, b8, pad; char attack[64]; };
+        struct M { char m[4]; unsigned seq, id; BYTE b6, b7, b8, kind; unsigned cat; char attack[60]; };
         #pragma pack(pop)
         static_assert(sizeof(M) == 80, "size");
         M m{}; memcpy(m.m, "SDMG", 4); m.seq = 1; m.id = 0x1405; m.b6 = 1; strcpy_s(m.attack, "Elf_Lt_L1_D1_F_LL_RR_4");
@@ -587,7 +587,11 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         M bad = m; bad.seq = 0; if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 603;
         bad = m; bad.attack[0] = 0; if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 604;   // empty name
         bad = m; bad.attack[3] = '\n'; if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 605;   // control character
-        bad = m; memset(bad.attack, 'A', 64); if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 606;   // not terminated
+        bad = m; memset(bad.attack, 'A', 60); if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 606;   // not terminated
+        bad = m; bad.kind = 2; if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 630;              // unknown kind
+        bad = m; bad.cat = 0x18F8004; if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 631;       // category not aligned
+        bad = m; bad.cat = 0x1000; if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 632;          // category outside the table area
+        bad = m; bad.cat = 0x18F8B48; if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 1) return 633;
         bad = m; memcpy(bad.m, "SDMX", 4); if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 607;
         // The entry hook on a fake sweep: 20-byte prologue, then "movzx eax, byte [rsp+0x40]; ret" (returns the 8th
         // argument): the wrapper must hand every argument, stack ones included, to the original.
@@ -664,6 +668,43 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         hit(2, pup, pupEng, nullptr, 0x1405);
         if (hit(13, (void*)rem, nullptr, nullptr, 30000) != 11 || removed != 0) return 625;
         if (hit(13, (void*)rem, nullptr, nullptr, 95000) != 0 || removed != 1) return 626;
+        // Records by name: a category table (global at exe+18F8000 -> {+0x28 count, +0x38 entries}), entries sorted by
+        // the IDS hash (identity table here), name through the getter (+0x10), hash at +0x28.
+        for (int i = 0; i < 256; ++i) base[0x13BAD70 + i] = (BYTE)i;
+        auto ids = [](const char* t) { unsigned h = 0; for (; *t; ++t) h = h * 0x397 + (unsigned)(int)(signed char)*t; return h; };
+        static BYTE ents[3 * 0x30], tab[0x40];
+        const char* nm[3] = {"Orc_Attack_Slash_1", "Orc_Attack_Kick", "Talion_Light_2"};
+        int ord[3] = {0, 1, 2};
+        for (int i = 0; i < 3; ++i) for (int j = i + 1; j < 3; ++j) if (ids(nm[ord[j]]) < ids(nm[ord[i]])) { int t = ord[i]; ord[i] = ord[j]; ord[j] = t; }
+        for (int i = 0; i < 3; ++i) { strcpy_s((char*)ents + i * 0x30 + 0x10, 0x18, nm[ord[i]]); *(unsigned*)(ents + i * 0x30 + 0x28) = ids(nm[ord[i]]); }
+        *(int*)(tab + 0x28) = 3; *(BYTE**)(tab + 0x38) = ents;
+        *(BYTE**)(base + 0x18F8000) = tab;
+        for (int i = 0; i < 3; ++i) if (hit(15, (void*)nm[ord[i]], nullptr, nullptr, 0x18F8000) != (LONG_PTR)(ents + i * 0x30)) return 640 + i;
+        if (hit(15, (void*)"Not_There", nullptr, nullptr, 0x18F8000) != 0 || hit(15, (void*)nm[0], nullptr, nullptr, 0x18F8008) != 0) return 643;
+        if (hit(16, ents + 0x30, nullptr, nullptr, 0) != 0x18F8000 || hit(16, ents + 0x31, nullptr, nullptr, 0) != 0) return 644;   // found by scan; inside an entry: no
+        // Kind 1 on the friend's side: an enemy of the host's world hit our Talion there; the puppet of that enemy is
+        // the attacker here, our Talion the target; the record is found by name in the category the host sent.
+        hit(1, (void*)nameFn, (void*)sweep, (void*)weap, 2);
+        static BYTE meEng[0x100]; *(ULONG_PTR*)(me + 8) = (ULONG_PTR)meEng; me[0x178] = 0;
+        static BYTE pupObj2[0x1000], pupEng2[0x100];
+        *(ULONG_PTR*)(pupObj2 + 8) = (ULONG_PTR)pupEng2; float pxf[7] = {5, 5, 5, 0, 0, 0, 1}; memcpy(pupEng2 + 8, pxf, sizeof(pxf));
+        hit(2, pupObj2, pupEng2, nullptr, 0x2406);
+        M k = m; k.seq = 50; k.kind = 1; k.id = 0x2406; k.cat = 0x18F8000; strcpy_s(k.attack, "Orc_Attack_Kick");
+        swCalls = 0;
+        hit(6, &k, nullptr, nullptr, sizeof(k));
+        int kick = 0; for (int i = 0; i < 3; ++i) if (ord[i] == 1) kick = i;
+        if (swCalls != 1 || sw[0] != (ULONG_PTR)meEng || sw[1] != (ULONG_PTR)pupObj2 || sw[3] != (ULONG_PTR)(ents + kick * 0x30)) return 645;
+        M k2 = k; k2.seq = 51; k2.id = 0x9999;                                                  // no puppet for that enemy: nothing
+        hit(6, &k2, nullptr, nullptr, sizeof(k2));
+        if (swCalls != 1) return 646;
+        // AI sees the friend (host): state 1 -> 2, flag bit 1 copied from our Talion, vt+0x310 called once per tick
+        static int stimCalls = 0; static ULONG_PTR vt[0x80];
+        auto stim = +[](ULONG_PTR p) { ++stimCalls; *(unsigned*)(p + 0x2D4) = 11; *(unsigned*)(p + 0x2D8) = 12; };
+        vt[0x310 / 8] = (ULONG_PTR)+stim;
+        *(ULONG_PTR*)second = (ULONG_PTR)vt; second[0xD00] = 1; second[0x178] = 0; me[0x178] = 2;
+        if (hit(14, nullptr, nullptr, nullptr, 0) != 1 || stimCalls != 1 || second[0xD00] != 2 || second[0x178] != 2) return 647;
+        second[0x178] = 1;                                                                     // a dead stand-in is left alone
+        if (hit(14, nullptr, nullptr, nullptr, 0) != 1 || stimCalls != 1) return 648;
         std::string log = ReadShared(P(L"sandbox\\somguard.log"));
         if (log.find("HITLOG sweep: attacker MY Talion") == std::string::npos || log.find("puppet, id 00001405), attack \"PL_Lt_Own_1\"") == std::string::npos) return 623;
         if (log.find("RAISED AN EXCEPTION; the hit relay is off") == std::string::npos || log.find("died here too (body kept)") == std::string::npos) return 624;

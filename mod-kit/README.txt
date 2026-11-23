@@ -15,7 +15,9 @@ What it does
   executions and stealth kills the victim is left free to play its part.
   If the host leaves (nothing from the host for 90 seconds), the friend's game brings back its own
   enemies for the rest of that session.
-  Not shared yet: orcs only notice and attack the host's Talion, captains / story / Nemesis are separate.
+  Orcs and the friend (TEST): in the host's world orcs can notice and fight the friend's Talion too; their
+  hits land on the friend's own Talion.
+  Not shared yet: captains / story / Nemesis are separate.
   The friend's first sheathe of a session may show the sword just disappear; after you have sheathed
   once yourself, theirs plays the full animation.
   Expect bugs.
