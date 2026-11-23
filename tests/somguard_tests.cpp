@@ -658,6 +658,12 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         if (hit(12, nullptr, nullptr, nullptr, 0) != 10) return 621;
         pup[0x178] = 1;
         if (hit(12, nullptr, nullptr, nullptr, 0) != 11) return 622;
+        // the host is silent: 30 s is not enough (window in the background); after 95 s the puppets go and the own spawns return
+        static int removed = 0;
+        auto rem = +[](ULONG_PTR) { ++removed; };
+        hit(2, pup, pupEng, nullptr, 0x1405);
+        if (hit(13, (void*)rem, nullptr, nullptr, 30000) != 11 || removed != 0) return 625;
+        if (hit(13, (void*)rem, nullptr, nullptr, 95000) != 0 || removed != 1) return 626;
         std::string log = ReadShared(P(L"sandbox\\somguard.log"));
         if (log.find("HITLOG sweep: attacker MY Talion") == std::string::npos || log.find("puppet, id 00001405), attack \"PL_Lt_Own_1\"") == std::string::npos) return 623;
         if (log.find("RAISED AN EXCEPTION; the hit relay is off") == std::string::npos || log.find("died here too (body kept)") == std::string::npos) return 624;

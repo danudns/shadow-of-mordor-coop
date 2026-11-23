@@ -5345,10 +5345,31 @@ void HandleSessCheck(const void* buf, int len) {
             n, h.role == 1 ? L"host" : h.role == 2 ? L"friend" : L"partner", a, b, matched, matched ? sum / matched : 0.0f, mx, missing, extra);
 }
 
+// Host gone (2026-11-23; README: "If the host disconnects, the friend's world has no roaming enemies until they restart").
+// The joiner skips its own population spawns for as long as it shows the host's. When nothing has come from the host
+// (positions or enemy snapshots) for npc_host_lost_s (default 90 s: the game stops while its window is in the
+// background, so short silences are normal), the joiner removes the puppets and spawns its own enemies again, for the
+// rest of this session (enemy sync stays off until the game is restarted with an invite).
+ULONGLONG g_npcHostLostMs = 90000, g_npcJoinT0 = 0;
+bool g_npcHostGone = false;
+void NpcJoinHostLostCheck(ULONGLONG now) {
+    if (g_npcRole != kNpcRoleJoin || g_npcHostGone) return;
+    if (!g_npcJoinT0) g_npcJoinT0 = now;
+    ULONGLONG last = g_npcJoinT0;
+    if (g_netHave && g_netLastRecv > last) last = g_netLastRecv;
+    if (g_npcLastSnapAt > last) last = g_npcLastSnapAt;
+    if (now - last < g_npcHostLostMs) return;
+    g_npcHostGone = true;
+    int had = g_puppetsN;
+    for (int i = g_puppetsN - 1; i >= 0; --i) if (!PuppetRemove(i)) break;
+    g_npcNoSpawn = false;
+    g_npcSyncStopped = true;
+    Log(L"NPCSYNC join: nothing from the host for %llu s; %d puppets removed, this game spawns its own enemies again (enemy sync off until a restart)", (now - last) / 1000, had);
+}
 void NpcSyncTick() {
     if (g_npcRole == kNpcRoleOff || !g_exeBase) return;
     ULONGLONG now = GetTickCount64();
-    if (g_npcRole == kNpcRoleHost) NpcHostTick(now); else NpcJoinTick(now);
+    if (g_npcRole == kNpcRoleHost) NpcHostTick(now); else { NpcJoinHostLostCheck(now); NpcJoinTick(now); }
     SessionCheckTick(now);
 }
 
@@ -6048,6 +6069,10 @@ void Startup(HMODULE self) {
                     g_paramFind = (ParamFind_t)(g_exeBase + kRvaParamFind); g_paramGet = (ParamGet_t)(g_exeBase + kRvaParamGet); g_paramSet = (ParamSet_t)(g_exeBase + kRvaParamSet);
                     g_reqInit = (ReqInit_t)(g_exeBase + kRvaReqInit); g_prePlay = (PrePlay_t)(g_exeBase + kRvaPrePlay);
                 }
+                {
+                    std::wstring lost = Ini(ini, L"npc_host_lost_s");
+                    if (!lost.empty()) { int v = _wtoi(lost.c_str()); if (v >= 10 && v <= 3600) g_npcHostLostMs = (ULONGLONG)v * 1000; }
+                }
                 if (g_npcRole) Log(L"NPCSYNC on as %s (phase 1: the host's roaming NPCs shown as puppets on the joining side)", g_npcRole == kNpcRoleHost ? L"HOST" : L"JOINER (own population spawns skipped)");
             }
             if (Ini(ini, L"hitnet") == L"1" || Ini(ini, L"hitlog") == L"1") {
@@ -6377,6 +6402,13 @@ EXPORT_C LONG_PTR SomGuardTest_Hit(int op, void* a, void* b, void* c, int n) {
     case 9: return g_hitsNoRecord;
     case 10: return InstallEntryHook((ULONG_PTR)a, kSweepPrologue, 20, (void*)&HitWrap, (void**)&g_sweepTramp) ? 1 : 0;
     case 11: return g_puppets[0].hitAt ? (LONG_PTR)(GetTickCount64() - g_puppets[0].hitAt) : -1;
+    case 13: {   // host lost: last host packet n ms ago, fake 4b65f0 in a; -> no-spawn * 10 + puppets left
+        g_removeFnTest = (RemoveObj_t)a; g_npcNoSpawn = true; g_npcHostGone = false; g_npcSyncStopped = false;
+        ULONGLONG now = GetTickCount64();
+        g_npcJoinT0 = now - (ULONGLONG)n; g_netHave = true; g_netLastRecv = now - (ULONGLONG)n; g_npcLastSnapAt = 0;
+        NpcJoinHostLostCheck(now);
+        return (g_npcNoSpawn ? 10 : 0) + g_puppetsN;
+    }
     case 12: {
         NpcSnapHdr h{}; NpcSnapEntry e{};
         memcpy(h.magic, "SNPC", 4); h.seq = ++g_npcRecvSeq + 1; h.count = 1;
