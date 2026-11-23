@@ -5217,6 +5217,26 @@ void HitStatLine() {
         g_hitsSeen, g_hitsSent, g_hitsApplied, g_hitsFallbackRec, g_hitsFallbackAtk, g_hitsNoTarget, g_hitsNoRecord, g_hitsBad, g_atkRecsN, g_npcAnimQuiet, g_npcDeathGraceRemoved);
 }
 
+// ---------------------------------------------------------------- clean quit (quitclean=1, 2026-11-23)
+// Every session with the second Talion's controller (ctrlslot) ended in 0xC0000005 at exe+D59E56: a reference count
+// underflow assert in d59db0, called from the exe's static destructors that the C runtime's doexit (exe+F0FDA8,
+// Visual Studio 2010 CRT: doexit(code, quick, retcaller)) runs AFTER the game's own shutdown (saves are written long
+// before). Without the controller the game exits with code 0. So: when the controller exists and the game is really
+// leaving (quick 0, retcaller 0), skip the destructors and go straight to ExitProcess(code), the call doexit itself
+// ends with. Other DLLs still get their normal process detach. Prologue: three register spills (15 bytes).
+typedef void (*DoExit_t)(UINT, int, int);
+constexpr ULONG_PTR kRvaDoExit = 0xF0FDA8;
+const BYTE kDoExitPrologue[15] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x44, 0x89, 0x44, 0x24, 0x18};
+DoExit_t g_doExitTramp = nullptr;
+bool g_quitClean = false;
+void DoExitWrap(UINT code, int quick, int retcaller) {
+    if (g_quitClean && g_slotCtrl && quick == 0 && retcaller == 0) {
+        Log(L"QUITCLEAN the game is quitting (code %u) with the partner's Talion controller in place: static destructors skipped (known crash at exe+D59E56), ExitProcess", code);
+        ExitProcess(code);
+    }
+    g_doExitTramp(code, quick, retcaller);
+}
+
 // ---------------------------------------------------------------- session check (both roles, with npcsync)
 // "Always check the session to be sure that what I see is what my friend sees" (2026-11-22). Every 5 s each side sends
 // reliable "SCHK" {magic, u32 seq, u32 role, float me[3], float partnerShown[3] (where this game shows the partner;
@@ -5926,6 +5946,10 @@ void Startup(HMODULE self) {
             AddVectoredExceptionHandler(1, &CrashLogHandler);
             Log(L"CRASHLOG handler installed (logs, never handles)");
         }
+        if (Ini(ini, L"quitclean") == L"1") {
+            g_quitClean = InstallEntryHook(g_exeBase + kRvaDoExit, kDoExitPrologue, 15, (void*)&DoExitWrap, (void**)&g_doExitTramp);
+            Log(L"QUITCLEAN %s", g_quitClean ? L"on: with the partner's controller, quitting skips the exe's static destructors" : L"NOT enabled: the hook could not be installed");
+        }
         if (Ini(ini, L"spawnlog") == L"1") {
             for (int i = 0; i < 2; ++i) InstallSpawnHook(i, g_exeBase + g_spawn[i].descRva, g_exeBase + g_spawn[i].createRva);
         }
@@ -6365,6 +6389,14 @@ EXPORT_C LONG_PTR SomGuardTest_Hit(int op, void* a, void* b, void* c, int n) {
     }
     }
     return -2;
+}
+// Clean quit: install the doexit hook on `fn` (a fake whose first 15 bytes are the prologue); `ctrl` stands in for the
+// second Talion's controller. Returns 1 if installed.
+EXPORT_C int SomGuardTest_Quit(void* fn, ULONG_PTR ctrl) {
+    if (!g_testMode) return -1;
+    g_slotCtrl = ctrl;
+    g_quitClean = InstallEntryHook((ULONG_PTR)fn, kDoExitPrologue, 15, (void*)&DoExitWrap, (void**)&g_doExitTramp);
+    return g_quitClean ? 1 : 0;
 }
 // Enemy sync: build one host snapshot against a fake image base; types come from NpcHostNoteSpawn.
 EXPORT_C int SomGuardTest_NpcSnapBuild(void* fakeBase, void** npcs, void** tmpls, int n, const float* me, BYTE* out, int cap) {

@@ -663,6 +663,35 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         if (log.find("RAISED AN EXCEPTION; the hit relay is off") == std::string::npos || log.find("died here too (body kept)") == std::string::npos) return 624;
         return 0;
     }
+    if (name == L"quit_clean") {
+        // doexit hook: a quick exit / no controller passes through to the original; a full exit with the controller
+        // ends the process at once with the game's exit code (this child must exit with 0x51).
+        auto q = (int (*)(void*, ULONG_PTR))GetProcAddress(g, "SomGuardTest_Quit");
+        if (!q) return 700;
+        BYTE* fn = (BYTE*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        const BYTE code[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x44, 0x89, 0x44, 0x24, 0x18, 0xC3};
+        memcpy(fn, code, sizeof(code));
+        FlushInstructionCache(GetCurrentProcess(), fn, sizeof(code));
+        if (q(fn, 0) != 1) return 701;
+        auto doexit = (void (*)(UINT, int, int))fn;
+        doexit(0x51, 0, 0);                    // no controller: the original runs (returns here)
+        if (q(fn, 0) != 0) return 703;         // a second install is refused: the bytes are the hook now
+        return 702;
+    }
+    if (name == L"quit_clean2") {
+        auto q = (int (*)(void*, ULONG_PTR))GetProcAddress(g, "SomGuardTest_Quit");
+        if (!q) return 710;
+        BYTE* fn = (BYTE*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        const BYTE code[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x44, 0x89, 0x44, 0x24, 0x18, 0xC3};
+        memcpy(fn, code, sizeof(code));
+        FlushInstructionCache(GetCurrentProcess(), fn, sizeof(code));
+        if (q(fn, 0x1234) != 1) return 711;
+        auto doexit = (void (*)(UINT, int, int))fn;
+        doexit(0x51, 1, 0);                    // quick exit: passes through
+        doexit(0x51, 0, 1);                    // _cexit-style (return to caller): passes through
+        doexit(0x51, 0, 0);                    // full exit with the controller: ExitProcess(0x51), never returns
+        return 712;
+    }
     if (name == L"session_check") {
         auto sp = (int (*)(const void*, int))GetProcAddress(g, "SomGuardTest_SessParse");
         if (!sp) return 560;
@@ -1533,6 +1562,8 @@ int wmain(int argc, wchar_t** argv) {
         {L"no_spawn", 0, [] { return true; }, false},
         {L"session_check", 0, [] { return true; }, false},
         {L"hit_relay", 0, [] { return true; }, false},
+        {L"quit_clean", 702, [] { return true; }, false},
+        {L"quit_clean2", 0x51, [] { return true; }, false},
         {L"npc_sync", 0, [] { return true; }, false},
         {L"sync_end", 0, [] { return true; }, false},
         {L"entry_hook", 0, [] { return true; }, false},
