@@ -571,6 +571,98 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         std::string log = ReadShared(P(L"sandbox\\somguard.log"));
         return log.find("NPCSYNC join: host type 1 = \"Orc_Archer\"") != std::string::npos && log.find("puppet #1 \"Orc_Archer\"") != std::string::npos && log.find("died; its puppet was removed") != std::string::npos ? 0 : 539;
     }
+    if (name == L"hit_relay") {
+        // Hit relay: SDMG parsing, the hook passing every argument through, the joiner sending its own Talion's hit on
+        // a puppet (and only that), the receiver replaying through the sweep with the partner's Talion, a remembered
+        // record, stand-ins, stale records, dead targets, an exception, and a dead puppet keeping its body.
+        auto hit = (LONG_PTR (*)(int, void*, void*, void*, int))GetProcAddress(g, "SomGuardTest_Hit");
+        if (!hit) return 600;
+        #pragma pack(push, 1)
+        struct M { char m[4]; unsigned seq, id; BYTE b6, b7, b8, pad; char attack[64]; };
+        #pragma pack(pop)
+        static_assert(sizeof(M) == 80, "size");
+        M m{}; memcpy(m.m, "SDMG", 4); m.seq = 1; m.id = 0x1405; m.b6 = 1; strcpy_s(m.attack, "Elf_Lt_L1_D1_F_LL_RR_4");
+        if (hit(0, &m, nullptr, nullptr, sizeof(m)) != 1) return 601;
+        if (hit(0, &m, nullptr, nullptr, sizeof(m) - 1) != 0) return 602;                      // wrong size
+        M bad = m; bad.seq = 0; if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 603;
+        bad = m; bad.attack[0] = 0; if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 604;   // empty name
+        bad = m; bad.attack[3] = '\n'; if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 605;   // control character
+        bad = m; memset(bad.attack, 'A', 64); if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 606;   // not terminated
+        bad = m; memcpy(bad.m, "SDMX", 4); if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 607;
+        // The entry hook on a fake sweep: 20-byte prologue, then "movzx eax, byte [rsp+0x40]; ret" (returns the 8th
+        // argument): the wrapper must hand every argument, stack ones included, to the original.
+        BYTE* fn = (BYTE*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        const BYTE code[] = {0x4C, 0x89, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08,
+                             0x0F, 0xB6, 0x44, 0x24, 0x40, 0xC3};
+        memcpy(fn, code, sizeof(code));
+        FlushInstructionCache(GetCurrentProcess(), fn, sizeof(code));
+        // fakes: records carry their name at +0x10; the game's name getter returns it
+        static char recA[0x40], recB[0x40], recOwn[0x40];
+        strcpy_s(recA + 0x10, 0x30, "Elf_Lt_L1_D1_F_LL_RR_4"); strcpy_s(recB + 0x10, 0x30, "Some_Other_Attack"); strcpy_s(recOwn + 0x10, 0x30, "PL_Lt_Own_1");
+        auto nameFn = +[](void* r) -> const char* { return (const char*)r + 0x10; };
+        static ULONG_PTR sw[8]; static int swCalls = 0; static bool swThrow = false;
+        auto sweep = +[](ULONG_PTR t, ULONG_PTR a, float* p, ULONG_PTR r, ULONG_PTR w, BYTE b6, BYTE b7, BYTE b8) -> unsigned {
+            if (swThrow) return *(volatile unsigned*)nullptr;
+            ++swCalls; sw[0] = t; sw[1] = a; sw[2] = (ULONG_PTR)p; sw[3] = r; sw[4] = w; sw[5] = b6; sw[6] = b7; sw[7] = b8; return 7;
+        };
+        auto weap = +[](ULONG_PTR w) -> ULONG_PTR { return w + 1; };
+        hit(1, (void*)nameFn, (void*)sweep, (void*)weap, 2);                                   // joiner
+        if (hit(10, fn, nullptr, nullptr, 0) != 1) return 608;
+        auto hooked = (unsigned (*)(ULONG_PTR, ULONG_PTR, float*, ULONG_PTR, ULONG_PTR, BYTE, BYTE, BYTE))fn;
+        BYTE* base = (BYTE*)VirtualAlloc(nullptr, 0x1988A90 + 0x10, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!base) return 609;
+        hit(4, base, nullptr, nullptr, 0);
+        static BYTE me[0x1000], second[0x1000], pup[0x1000], pupEng[0x100], secEng[0x100];
+        static ULONG_PTR playerSlot;
+        playerSlot = (ULONG_PTR)me;
+        *(ULONG_PTR*)(base + 0x1988A90) = (ULONG_PTR)&playerSlot;
+        *(ULONG_PTR*)(second + 8) = (ULONG_PTR)secEng; *(ULONG_PTR*)(second + 0x6D0) = 0x5000; *(ULONG_PTR*)(second + 0x910) = 0x6000;
+        float sxf[7] = {10, 20, 30, 0, 0, 0, 1}; memcpy(secEng + 8, sxf, sizeof(sxf));
+        hit(2, pup, pupEng, nullptr, 0x1405);
+        hit(3, second, nullptr, nullptr, 0);
+        // through the hook: our Talion hits the puppet -> passed through (8th argument back), remembered, sent once
+        // (no link in the test: "sent" is not counted, so check the puppet's hit time and the log instead)
+        if (hooked((ULONG_PTR)pupEng, (ULONG_PTR)me, nullptr, (ULONG_PTR)recOwn, 0, 4, 5, 6) != 6) return 610;
+        if (hit(11, nullptr, nullptr, nullptr, 0) < 0) return 611;                            // puppet marked as hit just now
+        hit(2, pup, pupEng, nullptr, 0x1405);                                                   // reset hitAt
+        hooked((ULONG_PTR)pupEng, (ULONG_PTR)second, nullptr, (ULONG_PTR)recB, 0, 0, 0, 0);    // the partner's Talion: remembered, not ours
+        if (hit(11, nullptr, nullptr, nullptr, 0) != -1) return 612;
+        hooked((ULONG_PTR)0x777000, (ULONG_PTR)me, nullptr, (ULONG_PTR)recA, 0, 0, 0, 0);      // not a puppet: nothing to send
+        if (hit(11, nullptr, nullptr, nullptr, 0) != -1) return 613;
+        // receive: replayed through the sweep with the partner's Talion, the remembered record, its position and weapon value
+        hit(1, (void*)nameFn, (void*)sweep, (void*)weap, 2);                                   // the fake sweep again (the hook set its trampoline)
+        swCalls = 0;
+        if (hit(6, &m, nullptr, nullptr, sizeof(m)) != 1 || swCalls != 1) return 614;
+        if (sw[0] != (ULONG_PTR)pupEng || sw[1] != (ULONG_PTR)second || sw[3] != (ULONG_PTR)recA || sw[4] != 0x6001 || sw[5] != 1) return 615;
+        if (hit(6, &m, nullptr, nullptr, sizeof(m)) != 1 || swCalls != 1) return 616;             // same seq: dropped
+        // unknown name: our own Talion's last attack stands in (recA: the last one our Talion used, at 613)
+        M u = m; u.seq = 2; strcpy_s(u.attack, "Never_Seen_Here");
+        if (hit(6, &u, nullptr, nullptr, sizeof(u)) != 2 || sw[3] != (ULONG_PTR)recA || hit(8, nullptr, nullptr, nullptr, 0) != 1) return 617;
+        // a record whose name changed (freed / reused) is forgotten, and without any stand-in the hit is skipped
+        strcpy_s(recA + 0x10, 0x30, "Reused_For_Something"); strcpy_s(recOwn + 0x10, 0x30, "Reused_Too");
+        M s = m; s.seq = 3;
+        if (hit(6, &s, nullptr, nullptr, sizeof(s)) != 2 || hit(9, nullptr, nullptr, nullptr, 0) != 1) return 618;
+        // a dead puppet is not hit again
+        strcpy_s(recA + 0x10, 0x30, "Elf_Lt_L1_D1_F_LL_RR_4");
+        hooked((ULONG_PTR)0x777000, (ULONG_PTR)me, nullptr, (ULONG_PTR)recA, 0, 0, 0, 0);      // seen again: remembered again
+        pup[0x178] = 1;
+        M d = m; d.seq = 4;
+        if (hit(6, &d, nullptr, nullptr, sizeof(d)) != 2) return 619;
+        pup[0x178] = 0;
+        // an exception in the game's sweep switches the relay off
+        swThrow = true;
+        M x = m; x.seq = 5;
+        if (hit(6, &x, nullptr, nullptr, sizeof(x)) != 2 || hit(7, nullptr, nullptr, nullptr, 0) != 1) return 620;
+        swThrow = false;
+        // the host says dead: a living puppet waits for the relayed hit (kept, not dead); once dead here the body stays
+        if (hit(12, nullptr, nullptr, nullptr, 0) != 10) return 621;
+        pup[0x178] = 1;
+        if (hit(12, nullptr, nullptr, nullptr, 0) != 11) return 622;
+        std::string log = ReadShared(P(L"sandbox\\somguard.log"));
+        if (log.find("HITLOG sweep: attacker MY Talion") == std::string::npos || log.find("puppet, id 00001405), attack \"PL_Lt_Own_1\"") == std::string::npos) return 623;
+        if (log.find("RAISED AN EXCEPTION; the hit relay is off") == std::string::npos || log.find("died here too (body kept)") == std::string::npos) return 624;
+        return 0;
+    }
     if (name == L"session_check") {
         auto sp = (int (*)(const void*, int))GetProcAddress(g, "SomGuardTest_SessParse");
         if (!sp) return 560;
@@ -1440,6 +1532,7 @@ int wmain(int argc, wchar_t** argv) {
         {L"npc_log", 0, [] { return true; }, false},
         {L"no_spawn", 0, [] { return true; }, false},
         {L"session_check", 0, [] { return true; }, false},
+        {L"hit_relay", 0, [] { return true; }, false},
         {L"npc_sync", 0, [] { return true; }, false},
         {L"sync_end", 0, [] { return true; }, false},
         {L"entry_hook", 0, [] { return true; }, false},

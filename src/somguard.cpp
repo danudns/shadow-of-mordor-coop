@@ -3576,6 +3576,8 @@ void HandleNpcType(const void* buf, int len);
 void HandleNpcAnim(const void* buf, int len);
 void HandleNpcKill(const void* buf, int len);
 void HandleSessCheck(const void* buf, int len);
+void HandleHitMsg(const void* buf, int len);
+void HitStatLine();
 void HandleAnimMsg(const void* buf, int len) {
     AnimMsg m;
     if (!ParseAnimMsg(buf, len, g_animRecvSeq, &m)) { ++g_animBad; return; }
@@ -3619,6 +3621,7 @@ void NetTick() {
         if (n == 132 && memcmp(buf, "SNAN", 4) == 0) { HandleNpcAnim(buf, n); continue; }                      // host's orc animation (UDP)
         if (n == 12 && memcmp(buf, "SKIL", 4) == 0) { HandleNpcKill(buf, n); continue; }                       // the friend killed a puppet (UDP)
         if (n >= 40 && memcmp(buf, "SCHK", 4) == 0) { HandleSessCheck(buf, n); continue; }                     // session check (UDP)
+        if (n == 80 && memcmp(buf, "SDMG", 4) == 0) { HandleHitMsg(buf, n); continue; }                        // the partner's hit (UDP)
         if (n == (int)sizeof(AnimMsg) && memcmp(buf, "SANM", 4) == 0) { HandleAnimMsg(buf, n); continue; }   // loopback attack message
         if (n == (int)sizeof(SwordMsg) && memcmp(buf, "SSWD", 4) == 0) { HandleSwordMsg(buf, n); continue; }   // loopback sword message
         if (n == (int)sizeof(TagMsg) && memcmp(buf, "STAG", 4) == 0) { HandleTagMsg(buf, n); continue; }       // loopback graph switch
@@ -3637,6 +3640,7 @@ void NetTick() {
             if (n == 132 && memcmp(ab, "SNAN", 4) == 0) { HandleNpcAnim(ab, n); continue; }
             if (n == 12 && memcmp(ab, "SKIL", 4) == 0) { HandleNpcKill(ab, n); continue; }
             if (n >= 40 && memcmp(ab, "SCHK", 4) == 0) { HandleSessCheck(ab, n); continue; }
+            if (n == 80 && memcmp(ab, "SDMG", 4) == 0) { HandleHitMsg(ab, n); continue; }
             if (n == (int)sizeof(SwordMsg)) HandleSwordMsg(ab, n); else if (n == (int)sizeof(TagMsg)) HandleTagMsg(ab, n);
             else if (n == 72) HandleAssetMsg(ab, n); else HandleAnimMsg(ab, n);
         }
@@ -4728,11 +4732,18 @@ void NpcHostTick(ULONGLONG now) {
         unsigned short cnt = 0;
         if (len >= (int)sizeof(NpcSnapHdr)) memcpy(&cnt, buf + 8, 2);
         Log(L"NPCSYNC host: %ld snapshots sent, last with %u NPCs, %d types known, %ld NPC animations sent, %ld kills from the friend applied", g_npcSnapsSent, cnt, g_hostTypesN, g_npcAnimSent, g_npcKillsApplied);
+        HitStatLine();
     }
 }
 // joiner state
 char g_joinTypes[64][56] = {};
-struct NpcPuppet { unsigned id; void* obj; ULONG_PTR eng, comp; int type; bool active, dead, killedHere; ULONGLONG lastSeen; NetSample ring[4]; int ringN; float move, dyaw; };
+struct NpcPuppet { unsigned id; void* obj; ULONG_PTR eng, comp; int type; bool active, dead, killedHere; ULONGLONG lastSeen; NetSample ring[4]; int ringN; float move, dyaw;
+                   ULONGLONG hitAt, deadAt; };   // hit relay: last hit on this side; when the host first reported it dead
+// Hit relay (hitnet=1), defined further down; the joiner's snapshot and animation handling read these.
+extern bool g_hitNet;
+extern ULONGLONG g_hitQuietMs;
+constexpr ULONGLONG kHitDeathGraceMs = 1500;   // the host says dead: wait this long for the relayed hit to kill the puppet here
+LONG g_npcAnimQuiet = 0, g_npcDeathGraceRemoved = 0;
 unsigned g_npcKillSendSeq = 0;
 LONG g_npcKillsSent = 0;
 ULONGLONG g_joinSyncUntil = 0;   // our own Talion is in a paired move (execution): leave nearby puppets alone
@@ -4878,6 +4889,17 @@ void HandleNpcAnim(const void* buf, int len) {
     NpcPuppet* p = nullptr;
     for (int i = 0; i < g_puppetsN && !p; ++i) if (g_puppets[i].active && g_puppets[i].id == m.id) p = &g_puppets[i];
     if (!p || !p->comp || !g_reqInit || !g_prePlay || !g_playTramp) return;
+    if (g_hitNet) {
+        // Hit relay: a puppet that is dead here keeps its own death pose; one hit just now plays the game's own
+        // reaction here, so the host NPC's reaction (sent as an animation) would play it a second time.
+        BYTE st = 0;
+        if (p->dead || p->killedHere || (Rd((ULONG_PTR)p->obj + 0x178, &st) && (st & 1))) return;
+        if (p->hitAt && now - p->hitAt < g_hitQuietMs) {
+            LONG q = ++g_npcAnimQuiet;
+            if (q <= 30 || q % 100 == 0) Log(L"HITNET join: \"%S\" for host NPC %08X not replayed: its puppet was hit %llu ms ago (#%ld)", m.name, m.id, now - p->hitAt, q);
+            return;
+        }
+    }
     int slot = g_npcReplayRing++ & 31;
     strcpy_s(g_npcReplayNames[slot], m.name);
     strcpy_s(g_npcReplayMasks[slot], m.mask);
@@ -4911,6 +4933,23 @@ void HandleNpcSnap(const void* buf, int len) {
         p->lastSeen = now;
         if (p->killedHere && !(e.flags & kNpcFlagDead)) continue;   // waiting for the host to confirm
         if (e.flags & kNpcFlagDead) {   // launches 72/73: hidden (and moved) it kept its outline -> remove it
+            if (g_hitNet) {
+                // Hit relay: the hit that killed the host's NPC was replayed here too, so the puppet normally dies
+                // with the game's own death animation: keep that body (removed when the host drops its own body).
+                BYTE st = 0;
+                if (p->killedHere || (Rd((ULONG_PTR)p->obj + 0x178, &st) && (st & 1))) {
+                    if (!p->dead) {
+                        p->dead = true;
+                        LONG n = ++g_npcDeaths;
+                        if (n <= 60 || n % 50 == 0) Log(L"NPCSYNC join: host NPC %08X died; its puppet died here too (body kept)", e.id);
+                    }
+                    continue;
+                }
+                if (!p->deadAt) p->deadAt = now;
+                if (now - p->deadAt < kHitDeathGraceMs) continue;   // the relayed hit may still be on its way
+                LONG g = ++g_npcDeathGraceRemoved;
+                if (g <= 30 || g % 50 == 0) Log(L"HITNET join: host NPC %08X is dead there but its puppet still lives here after %llu ms; removed (#%ld)", e.id, kHitDeathGraceMs, g);
+            }
             if (!PuppetRemove((int)(p - g_puppets))) return;
             LONG n = ++g_npcDeaths;
             if (n <= 60 || n % 50 == 0) Log(L"NPCSYNC join: host NPC %08X died; its puppet was removed", e.id);
@@ -4967,8 +5006,217 @@ void NpcJoinTick(ULONGLONG now) {
         for (int i = 0; i < g_puppetsN; ++i) active += g_puppets[i].active;
         Log(L"NPCSYNC join: %ld snapshots ok, %ld rejected, %d puppets, %ld spawned, %ld removed, %ld deaths, %ld NPC animations replayed", g_npcSnapsGood, g_npcSnapsBad, g_puppetsN, g_npcPuppetSpawns, g_npcRemoved, g_npcDeaths, g_npcAnimReplays);
         (void)active;
+        HitStatLine();
     }
 }
+// ---------------------------------------------------------------- hit relay (hitnet=1; phase 2, 2026-11-23)
+// Not shared before: the friend's hits that do not kill, and the way orcs fall. Every melee hit goes through the attack
+// sweep c73a60 (strings "[COMBAT|STATS]: Target can not be damaged during attack %s"); the APPLYDAMAGE event (c1c780)
+// calls it as c73a60(target engine object, attacker character, float* attacker position (4b6cf0), attack record,
+// 7bc9a0(attacker+0x910) (the current weapon's value), 0, 0, 0). From static reading only; HITLOG confirms it in the
+// game. The sweep checks alignment and immunity, applies the damage and plays the reaction with the game's own code.
+// The mod hooks its entry (20-byte prologue: four register spills, nothing RIP-relative):
+//  - joiner: our own Talion hits a puppet -> reliable "SDMG" to the host;
+//  - host: our own Talion hits an NPC that has a puppet (in the snapshot) -> the same message to the joiner.
+// SDMG {magic, u32 seq, u32 host NPC id, u8 b6, b7, b8, pad, char attack[64]} (80 bytes, channel 9). The receiver
+// replays the hit on its copy (host: the real NPC, joiner: the puppet) through the sweep itself, attacker = the second
+// Talion (the partner) so the target turns on the right Talion; replays are never sent back. Both copies get every
+// hit, so staggers, health and deaths follow the game's own rules on both screens. Attack records are data objects
+// (other addresses in the other game): each side remembers the records it sees by name (aa1cf0) and checks the name
+// again before use; an unknown name falls back to our own Talion's last attack (logged).
+#pragma pack(push, 1)
+struct HitMsg { char magic[4]; unsigned seq, id; BYTE b6, b7, b8, pad; char attack[64]; };
+#pragma pack(pop)
+static_assert(sizeof(HitMsg) == 80, "hit message layout");
+constexpr ULONG_PTR kRvaSweep = 0xC73A60, kRvaWeaponValue = 0x7BC9A0;
+constexpr ULONG_PTR kCharCombatComp = 0x6D0, kCharWeaponComp = 0x910;
+const BYTE kSweepPrologue[20] = {0x4C, 0x89, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18,
+                                 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08};
+typedef unsigned (*Sweep_t)(ULONG_PTR, ULONG_PTR, float*, ULONG_PTR, ULONG_PTR, BYTE, BYTE, BYTE);
+typedef ULONG_PTR (*WeaponVal_t)(ULONG_PTR);
+Sweep_t g_sweepTramp = nullptr;
+WeaponVal_t g_weaponValFn = nullptr;
+bool g_hitNet = false, g_hitLog = false, g_hitStopped = false;
+ULONGLONG g_hitQuietMs = 700;
+volatile LONG g_hitReplaying = 0;
+int g_hitLogLeft = 60;
+unsigned g_hitSendSeq = 0, g_hitRecvSeq = 0;
+ULONGLONG g_hitRecvAt = 0;
+LONG g_hitsSeen = 0, g_hitsSent = 0, g_hitsApplied = 0, g_hitsNoTarget = 0, g_hitsNoRecord = 0, g_hitsFallbackRec = 0, g_hitsFallbackAtk = 0, g_hitsBad = 0;
+struct AtkRec { char name[64]; ULONG_PTR rec; };
+AtkRec g_atkRecs[256] = {};
+int g_atkRecsN = 0, g_atkRecsNext = 0;
+ULONG_PTR g_atkLastOwn = 0;
+char g_atkLastOwnName[64] = {};
+// Printable ASCII, NUL-terminated inside cap, not empty (record names are only compared, never formatted for the game).
+bool HitNameOk(const char* n, size_t cap) {
+    size_t i = 0;
+    for (; i < cap && n[i]; ++i) if (n[i] < 0x20 || n[i] > 0x7E) return false;
+    return i > 0 && i < cap;
+}
+bool ParseHitMsg(const void* buf, int len, HitMsg* m) {
+    if (len != (int)sizeof(HitMsg)) return false;
+    memcpy(m, buf, sizeof(*m));
+    return memcmp(m->magic, "SDMG", 4) == 0 && m->seq != 0 && HitNameOk(m->attack, sizeof(m->attack));
+}
+// Name of a record via aa1cf0 (SEH); empty if unreadable.
+void AtkName(ULONG_PTR rec, char* out, size_t cap) {
+    out[0] = 0;
+    const char* s = nullptr;
+    if (!rec || !g_assetNameFn || !SafeAssetName(rec, &s) || !s) return;
+    char tmp[64] = {};
+    ReadCString((ULONG_PTR)s, tmp, sizeof(tmp));
+    if (!HitNameOk(tmp, sizeof(tmp))) return;
+    strncpy_s(out, cap, tmp, _TRUNCATE);
+}
+void AtkRemember(ULONG_PTR rec, const char* name) {
+    for (int i = 0; i < g_atkRecsN; ++i) if (strcmp(g_atkRecs[i].name, name) == 0) { g_atkRecs[i].rec = rec; return; }
+    AtkRec& a = g_atkRecs[g_atkRecsNext];
+    g_atkRecsNext = (g_atkRecsNext + 1) % 256;
+    if (g_atkRecsN < 256) ++g_atkRecsN;
+    strcpy_s(a.name, name);
+    a.rec = rec;
+}
+// A remembered record for `name` that still carries that name; 0 if none.
+ULONG_PTR AtkFind(const char* name) {
+    for (int i = 0; i < g_atkRecsN; ++i) {
+        if (strcmp(g_atkRecs[i].name, name) != 0) continue;
+        char now[64];
+        AtkName(g_atkRecs[i].rec, now, sizeof(now));
+        if (strcmp(now, name) == 0) return g_atkRecs[i].rec;
+        g_atkRecs[i].name[0] = 0;   // stale: forget it
+    }
+    return 0;
+}
+ULONG_PTR MyTalion() {
+    ULONG_PTR b = 0, player = 0;
+    return Rd(g_exeBase + kRvaPlayersBegin, &b) && b && Rd(b, &player) ? player : 0;
+}
+ULONG_PTR SecondTalion() { return (g_puppetVtRva == kRvaPlayerVtbl) ? (ULONG_PTR)g_puppetObj : 0; }
+// Network id of the synced NPC (host) / puppet (joiner) behind a target engine object; 0 if none.
+unsigned HitTargetId(ULONG_PTR tgtEng, NpcPuppet** pup) {
+    if (pup) *pup = nullptr;
+    if (!tgtEng) return 0;
+    if (g_npcRole == kNpcRoleJoin) {
+        for (int i = 0; i < g_puppetsN; ++i)
+            if (g_puppets[i].active && g_puppets[i].eng == tgtEng) { if (pup) *pup = &g_puppets[i]; return g_puppets[i].id; }
+    } else if (g_npcRole == kNpcRoleHost) {
+        for (int i = 0; i < g_hostCompsN; ++i) {   // NPCs of the last snapshot: the joiner has a puppet for them
+            ULONG_PTR npc = HostNpcById(g_hostComps[i].id), eng = 0;
+            if (npc && Rd(npc + 8, &eng) && eng == tgtEng) return g_hostComps[i].id;
+        }
+    }
+    return 0;
+}
+const wchar_t* HitWho(ULONG_PTR ch, ULONG_PTR me, ULONG_PTR second) { return !ch ? L"nobody" : ch == me ? L"MY Talion" : ch == second ? L"SECOND Talion" : L"other"; }
+void SendHit(unsigned id, const char* name, BYTE b6, BYTE b7, BYTE b8) {
+    if (!g_netEnabled || g_netDone || (g_netSteam ? (!g_steamNet || !g_steamPeer) : g_netSock == INVALID_SOCKET)) return;
+    HitMsg m{};
+    memcpy(m.magic, "SDMG", 4);
+    m.seq = ++g_hitSendSeq;
+    m.id = id;
+    m.b6 = b6; m.b7 = b7; m.b8 = b8;
+    strncpy_s(m.attack, name, _TRUNCATE);
+    if (g_netSteam) SafeSteamSendOn(&m, sizeof(m), 2, kAnimChannel);
+    else NetSendRaw(&m, (int)sizeof(m));
+    ++g_hitsSent;
+}
+// Runs in the hooked sweep, before the game's own code, for every hit in this game (never for our replays).
+void HitObserve(ULONG_PTR tgtEng, ULONG_PTR atk, const float* pos, ULONG_PTR rec, ULONG_PTR wv, BYTE b6, BYTE b7, BYTE b8) {
+    ++g_hitsSeen;
+    char name[64];
+    AtkName(rec, name, sizeof(name));
+    if (name[0]) AtkRemember(rec, name);
+    ULONG_PTR me = MyTalion(), second = SecondTalion();
+    if (atk && atk == me && name[0]) { g_atkLastOwn = rec; strcpy_s(g_atkLastOwnName, name); }
+    NpcPuppet* pup = nullptr;
+    unsigned id = HitTargetId(tgtEng, &pup);
+    if (g_hitLogLeft > 0) {
+        --g_hitLogLeft;
+        ULONG_PTR tgtObj = 0;
+        Rd(tgtEng + 0x38, &tgtObj);
+        float p[3] = {};
+        if (pos) SafeCopy(p, pos, sizeof(p));
+        Log(L"HITLOG sweep: attacker %s (%p) -> target eng %p obj %p (%s, id %08X), attack \"%S\" rec %p, pos (%.0f %.0f %.0f), weapon value %p, flags %u %u %u",
+            HitWho(atk, me, second), (void*)atk, (void*)tgtEng, (void*)tgtObj, tgtObj == me ? L"MY Talion" : tgtObj == second ? L"SECOND Talion" : id ? (g_npcRole == kNpcRoleJoin ? L"puppet" : L"synced NPC") : L"other",
+            id, name[0] ? name : "?", (void*)rec, p[0], p[1], p[2], (void*)wv, b6, b7, b8);
+    }
+    if (!g_hitNet || g_hitStopped || !atk || atk != me || !id || !name[0]) return;
+    if (pup) pup->hitAt = GetTickCount64();
+    SendHit(id, name, b6, b7, b8);
+}
+unsigned HitWrap(ULONG_PTR tgtEng, ULONG_PTR atk, float* pos, ULONG_PTR rec, ULONG_PTR wv, BYTE b6, BYTE b7, BYTE b8) {
+    if (!g_hitReplaying) HitObserve(tgtEng, atk, pos, rec, wv, b6, b7, b8);   // reads under SEH only
+    return g_sweepTramp(tgtEng, atk, pos, rec, wv, b6, b7, b8);
+}
+bool SafeWeaponVal(ULONG_PTR ch, ULONG_PTR* out) {
+    __try { ULONG_PTR w = *(ULONG_PTR*)(ch + kCharWeaponComp); *out = w ? g_weaponValFn(w) : 0; return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool SafeSweep(ULONG_PTR tgtEng, ULONG_PTR atk, float* pos, ULONG_PTR rec, ULONG_PTR wv, BYTE b6, BYTE b7, BYTE b8, unsigned* res) {
+    InterlockedExchange(&g_hitReplaying, 1);
+    bool ok = true;
+    __try { *res = g_sweepTramp(tgtEng, atk, pos, rec, wv, b6, b7, b8); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+    InterlockedExchange(&g_hitReplaying, 0);
+    return ok;
+}
+void HandleHitMsg(const void* buf, int len) {
+    if (!g_hitNet || g_hitStopped || !g_sweepTramp) return;
+    HitMsg m;
+    if (!ParseHitMsg(buf, len, &m)) { ++g_hitsBad; return; }
+    ULONGLONG now = GetTickCount64();
+    bool fresh = g_hitRecvAt && now - g_hitRecvAt < kNetRestartGapMs;
+    if (fresh && m.seq <= g_hitRecvSeq) return;   // reliable channel: only a restarted partner counts from 1 again
+    g_hitRecvSeq = m.seq; g_hitRecvAt = now;
+    // the target here
+    ULONG_PTR tgtEng = 0, tgtChar = 0;
+    NpcPuppet* pup = nullptr;
+    if (g_npcRole == kNpcRoleHost) {
+        tgtChar = HostNpcById(m.id);
+        if (tgtChar) Rd(tgtChar + 8, &tgtEng);
+    } else if (g_npcRole == kNpcRoleJoin) {
+        for (int i = 0; i < g_puppetsN && !pup; ++i) if (g_puppets[i].active && g_puppets[i].id == m.id) pup = &g_puppets[i];
+        if (pup) { tgtChar = (ULONG_PTR)pup->obj; tgtEng = pup->eng; }
+    }
+    BYTE st = 0;
+    if (!tgtEng || (Rd(tgtChar + 0x178, &st) && (st & 1))) { ++g_hitsNoTarget; return; }   // gone or dead already
+    // the attacker here: the partner's Talion, if it can fight (combat component), else our own
+    ULONG_PTR atk = SecondTalion(), cc = 0;
+    bool fallbackAtk = false;
+    if (!atk || !Rd(atk + kCharCombatComp, &cc) || !cc) {
+        atk = MyTalion(); fallbackAtk = true;
+        if (++g_hitsFallbackAtk <= 5) Log(L"HITNET the partner's Talion has no combat component here; the hit \"%S\" is replayed with our own Talion as attacker", m.attack);
+    }
+    if (!atk) return;
+    ULONG_PTR rec = AtkFind(m.attack);
+    bool fallbackRec = false;
+    if (!rec && g_atkLastOwn && AtkFind(g_atkLastOwnName) == g_atkLastOwn) { rec = g_atkLastOwn; fallbackRec = true; ++g_hitsFallbackRec; }
+    if (!rec) { if (++g_hitsNoRecord <= 30) Log(L"HITNET no attack record known here for \"%S\" yet; hit on %08X skipped", m.attack, m.id); return; }
+    ULONG_PTR aeng = 0, wv = 0;
+    float axf[7] = {};
+    if (!Rd(atk + 8, &aeng) || !ReadXf(aeng, axf)) return;
+    if (!SafeWeaponVal(atk, &wv)) { wv = 0; }
+    if (pup) pup->hitAt = now;
+    unsigned res = 0;
+    if (!SafeSweep(tgtEng, atk, axf, rec, wv, m.b6, m.b7, m.b8, &res)) {
+        g_hitStopped = true;
+        Log(L"HITNET replaying \"%S\" on %08X RAISED AN EXCEPTION; the hit relay is off for this session", m.attack, m.id);
+        return;
+    }
+    BYTE after = 0;
+    Rd(tgtChar + 0x178, &after);
+    LONG n = ++g_hitsApplied;
+    if (n <= 80 || n % 100 == 0)
+        Log(L"HITNET %s: the partner's hit \"%S\"%s on %08X replayed (attacker %s, result %u, dead now %u) #%ld", g_npcRole == kNpcRoleHost ? L"host" : L"join",
+            m.attack, fallbackRec ? L" (record unknown here: used our last attack)" : L"", m.id, fallbackAtk ? L"our own Talion" : L"the partner's Talion", res, after & 1, n);
+}
+void HitStatLine() {
+    if (!g_hitNet && !g_hitLog) return;
+    Log(L"HITNET %ld hits seen, %ld sent, %ld replayed (%ld with a stand-in record, %ld with our own Talion as attacker), %ld without target, %ld without record, %ld bad, %d records known, %ld partner animations skipped after a hit, %ld puppets removed without dying here",
+        g_hitsSeen, g_hitsSent, g_hitsApplied, g_hitsFallbackRec, g_hitsFallbackAtk, g_hitsNoTarget, g_hitsNoRecord, g_hitsBad, g_atkRecsN, g_npcAnimQuiet, g_npcDeathGraceRemoved);
+}
+
 // ---------------------------------------------------------------- session check (both roles, with npcsync)
 // "Always check the session to be sure that what I see is what my friend sees" (2026-11-22). Every 5 s each side sends
 // reliable "SCHK" {magic, u32 seq, u32 role, float me[3], float partnerShown[3] (where this game shows the partner;
@@ -5006,13 +5254,14 @@ int SessLocalNpcs(SessNpc* out, int cap) {
         for (int i = 0; i < g_hostCompsN && n < cap; ++i) {
             ULONG_PTR npc = HostNpcById(g_hostComps[i].id), eng = 0;
             float xf[7];
-            if (!npc || !Rd(npc + 8, &eng) || !ReadXf(eng, xf)) continue;
+            BYTE st = 0;
+            if (!npc || !Rd(npc + 8, &eng) || !ReadXf(eng, xf) || (Rd(npc + 0x178, &st) && (st & 1))) continue;   // bodies are not compared
             out[n].id = g_hostComps[i].id; memcpy(out[n].pos, xf, 12); ++n;
         }
     } else if (g_npcRole == kNpcRoleJoin) {
         for (int i = 0; i < g_puppetsN && n < cap; ++i) {
             float xf[7];
-            if (!g_puppets[i].active || g_puppets[i].killedHere || !ReadXf(g_puppets[i].eng, xf)) continue;
+            if (!g_puppets[i].active || g_puppets[i].killedHere || g_puppets[i].dead || !ReadXf(g_puppets[i].eng, xf)) continue;
             out[n].id = g_puppets[i].id; memcpy(out[n].pos, xf, 12); ++n;
         }
     }
@@ -5777,6 +6026,18 @@ void Startup(HMODULE self) {
                 }
                 if (g_npcRole) Log(L"NPCSYNC on as %s (phase 1: the host's roaming NPCs shown as puppets on the joining side)", g_npcRole == kNpcRoleHost ? L"HOST" : L"JOINER (own population spawns skipped)");
             }
+            if (Ini(ini, L"hitnet") == L"1" || Ini(ini, L"hitlog") == L"1") {
+                // Hit relay (phase 2): hook the attack sweep c73a60; hitlog = log the first sweeps only.
+                g_assetNameFn = (AssetName_t)(g_exeBase + kRvaAssetName);
+                g_weaponValFn = (WeaponVal_t)(g_exeBase + kRvaWeaponValue);
+                std::wstring q = Ini(ini, L"hitnet_quiet_ms");
+                if (!q.empty()) { int v = _wtoi(q.c_str()); if (v >= 0 && v <= 5000) g_hitQuietMs = (ULONGLONG)v; }
+                if (InstallEntryHook(g_exeBase + kRvaSweep, kSweepPrologue, 20, (void*)&HitWrap, (void**)&g_sweepTramp)) {
+                    g_hitLog = true;
+                    g_hitNet = Ini(ini, L"hitnet") == L"1" && g_npcRole != kNpcRoleOff;   // the link itself is checked on every send
+                    Log(L"HITNET hook on c73a60 installed: %s (quiet %llu ms after a hit)", g_hitNet ? L"hits on shared enemies are sent and the partner's are replayed (CHANGES the game)" : L"logging the first sweeps only", g_hitQuietMs);
+                } else Log(L"HITNET NOT enabled: the hook could not be installed");
+            }
             if (Ini(ini, L"npc_nospawn") == L"1") { g_npcNoSpawn = true; Log(L"NPCPROBE no-spawn on (CHANGES the game): population NPC spawns are skipped, their arguments recorded"); }
             if (Ini(ini, L"inputmirror") == L"1") {
                 g_inputMirror = true;
@@ -6068,6 +6329,42 @@ EXPORT_C int SomGuardTest_NpcKill(void* fakeBase, unsigned id, int deadFirst) {
     }
     g_exeBase = saved;
     return r;
+}
+// Hit relay. op 0: parse (a = buffer, n = length) -> 1/0. op 1: fakes (a = aa1cf0, b = sweep, c = 7bc9a0) and role n.
+// op 2: puppet 0 = {obj a, engine b, id n}. op 3: second Talion = a. op 4: fake image base a (players list).
+// op 5: one sweep through the hook's observer (a = target engine, b = attacker, c = record) -> hits sent so far.
+// op 6: HandleHitMsg(a, n) -> hits replayed. op 7: stopped. op 8: stand-in records used. op 9: hits without a record.
+// op 10: install the entry hook on a (a fake sweep whose first 20 bytes are the prologue) -> 1 if installed.
+// op 11: puppet 0 hitAt (ms ago, -1 if never). op 12: joiner snapshot reports puppet 0 dead -> puppets left.
+EXPORT_C LONG_PTR SomGuardTest_Hit(int op, void* a, void* b, void* c, int n) {
+    if (!g_testMode) return -1;
+    switch (op) {
+    case 0: { HitMsg m; return ParseHitMsg(a, n, &m) ? 1 : 0; }
+    case 1: g_assetNameFn = (AssetName_t)a; g_sweepTramp = (Sweep_t)b; g_weaponValFn = (WeaponVal_t)c; g_npcRole = n;
+            g_hitNet = g_hitLog = true; g_hitStopped = false; return 0;
+    case 2: memset(&g_puppets[0], 0, sizeof(NpcPuppet)); g_puppets[0].obj = a; g_puppets[0].eng = (ULONG_PTR)b; g_puppets[0].id = (unsigned)n;
+            g_puppets[0].active = true; g_puppets[0].lastSeen = GetTickCount64(); g_puppetsN = 1; return 0;
+    case 3: g_puppetObj = a; g_puppetVtRva = kRvaPlayerVtbl; return 0;
+    case 4: g_exeBase = (ULONG_PTR)a; return 0;
+    case 5: HitObserve((ULONG_PTR)a, (ULONG_PTR)b, nullptr, (ULONG_PTR)c, 0, 1, 2, 3); return g_hitsSent;
+    case 6: HandleHitMsg(a, n); return g_hitsApplied;
+    case 7: return g_hitStopped ? 1 : 0;
+    case 8: return g_hitsFallbackRec;
+    case 9: return g_hitsNoRecord;
+    case 10: return InstallEntryHook((ULONG_PTR)a, kSweepPrologue, 20, (void*)&HitWrap, (void**)&g_sweepTramp) ? 1 : 0;
+    case 11: return g_puppets[0].hitAt ? (LONG_PTR)(GetTickCount64() - g_puppets[0].hitAt) : -1;
+    case 12: {
+        NpcSnapHdr h{}; NpcSnapEntry e{};
+        memcpy(h.magic, "SNPC", 4); h.seq = ++g_npcRecvSeq + 1; h.count = 1;
+        e.id = g_puppets[0].id; e.flags = kNpcFlagDead;
+        BYTE buf[sizeof(h) + sizeof(e)];
+        memcpy(buf, &h, sizeof(h)); memcpy(buf + sizeof(h), &e, sizeof(e));
+        g_npcLastSnapAt = 0;
+        HandleNpcSnap(buf, (int)sizeof(buf));
+        return g_puppetsN * 10 + (g_puppetsN ? (g_puppets[0].dead ? 1 : 0) : 0);
+    }
+    }
+    return -2;
 }
 // Enemy sync: build one host snapshot against a fake image base; types come from NpcHostNoteSpawn.
 EXPORT_C int SomGuardTest_NpcSnapBuild(void* fakeBase, void** npcs, void** tmpls, int n, const float* me, BYTE* out, int cap) {
