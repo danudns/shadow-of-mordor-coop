@@ -1,0 +1,12 @@
+# build output
+build/
+*.obj
+*.exp
+*.lib
+*.pdb
+# never commit game files or built mods: the DLL is published as a release asset
+*.dll
+*.exe
+*.sav
+# logs may contain SteamIDs and local paths
+*.log
