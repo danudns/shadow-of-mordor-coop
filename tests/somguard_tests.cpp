@@ -621,23 +621,26 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         playerSlot = (ULONG_PTR)me;
         *(ULONG_PTR*)(base + 0x1988A90) = (ULONG_PTR)&playerSlot;
         *(ULONG_PTR*)(second + 8) = (ULONG_PTR)secEng; *(ULONG_PTR*)(second + 0x6D0) = 0x5000; *(ULONG_PTR*)(second + 0x910) = 0x6000;
+        static BYTE meEng[0x100];
+        *(ULONG_PTR*)(me + 8) = (ULONG_PTR)meEng; *(ULONG_PTR*)(meEng + 0x38) = (ULONG_PTR)me;
+        *(ULONG_PTR*)(secEng + 0x38) = (ULONG_PTR)second; *(ULONG_PTR*)(pupEng + 0x38) = (ULONG_PTR)pup;
         float sxf[7] = {10, 20, 30, 0, 0, 0, 1}; memcpy(secEng + 8, sxf, sizeof(sxf));
         hit(2, pup, pupEng, nullptr, 0x1405);
         hit(3, second, nullptr, nullptr, 0);
         // through the hook: our Talion hits the puppet -> passed through (8th argument back), remembered, sent once
         // (no link in the test: "sent" is not counted, so check the puppet's hit time and the log instead)
-        if (hooked((ULONG_PTR)pupEng, (ULONG_PTR)me, nullptr, (ULONG_PTR)recOwn, 0, 4, 5, 6) != 6) return 610;
+        if (hooked((ULONG_PTR)meEng, (ULONG_PTR)pup, nullptr, (ULONG_PTR)recOwn, 0, 4, 5, 6) != 6) return 610;
         if (hit(11, nullptr, nullptr, nullptr, 0) < 0) return 611;                            // puppet marked as hit just now
         hit(2, pup, pupEng, nullptr, 0x1405);                                                   // reset hitAt
-        hooked((ULONG_PTR)pupEng, (ULONG_PTR)second, nullptr, (ULONG_PTR)recB, 0, 0, 0, 0);    // the partner's Talion: remembered, not ours
+        hooked((ULONG_PTR)secEng, (ULONG_PTR)pup, nullptr, (ULONG_PTR)recB, 0, 0, 0, 0);       // the partner's Talion: remembered, not ours
         if (hit(11, nullptr, nullptr, nullptr, 0) != -1) return 612;
-        hooked((ULONG_PTR)0x777000, (ULONG_PTR)me, nullptr, (ULONG_PTR)recA, 0, 0, 0, 0);      // not a puppet: nothing to send
+        hooked((ULONG_PTR)meEng, (ULONG_PTR)0x777000, nullptr, (ULONG_PTR)recA, 0, 0, 0, 0);   // not a puppet: nothing to send
         if (hit(11, nullptr, nullptr, nullptr, 0) != -1) return 613;
         // receive: replayed through the sweep with the partner's Talion, the remembered record, its position and weapon value
         hit(1, (void*)nameFn, (void*)sweep, (void*)weap, 2);                                   // the fake sweep again (the hook set its trampoline)
         swCalls = 0;
         if (hit(6, &m, nullptr, nullptr, sizeof(m)) != 1 || swCalls != 1) return 614;
-        if (sw[0] != (ULONG_PTR)pupEng || sw[1] != (ULONG_PTR)second || sw[3] != (ULONG_PTR)recA || sw[4] != 0x6001 || sw[5] != 1) return 615;
+        if (sw[0] != (ULONG_PTR)secEng || sw[1] != (ULONG_PTR)pup || sw[3] != (ULONG_PTR)recA || sw[4] != 0x6001 || sw[5] != 1) return 615;
         if (hit(6, &m, nullptr, nullptr, sizeof(m)) != 1 || swCalls != 1) return 616;             // same seq: dropped
         // unknown name: our own Talion's last attack stands in (recA: the last one our Talion used, at 613)
         M u = m; u.seq = 2; strcpy_s(u.attack, "Never_Seen_Here");
@@ -648,7 +651,7 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         if (hit(6, &s, nullptr, nullptr, sizeof(s)) != 2 || hit(9, nullptr, nullptr, nullptr, 0) != 1) return 618;
         // a dead puppet is not hit again
         strcpy_s(recA + 0x10, 0x30, "Elf_Lt_L1_D1_F_LL_RR_4");
-        hooked((ULONG_PTR)0x777000, (ULONG_PTR)me, nullptr, (ULONG_PTR)recA, 0, 0, 0, 0);      // seen again: remembered again
+        hooked((ULONG_PTR)meEng, (ULONG_PTR)0x777000, nullptr, (ULONG_PTR)recA, 0, 0, 0, 0);   // seen again: remembered again
         pup[0x178] = 1;
         M d = m; d.seq = 4;
         if (hit(6, &d, nullptr, nullptr, sizeof(d)) != 2) return 619;
@@ -685,7 +688,7 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         // Kind 1 on the friend's side: an enemy of the host's world hit our Talion there; the puppet of that enemy is
         // the attacker here, our Talion the target; the record is found by name in the category the host sent.
         hit(1, (void*)nameFn, (void*)sweep, (void*)weap, 2);
-        static BYTE meEng[0x100]; *(ULONG_PTR*)(me + 8) = (ULONG_PTR)meEng; me[0x178] = 0;
+        me[0x178] = 0;
         static BYTE pupObj2[0x1000], pupEng2[0x100];
         *(ULONG_PTR*)(pupObj2 + 8) = (ULONG_PTR)pupEng2; float pxf[7] = {5, 5, 5, 0, 0, 0, 1}; memcpy(pupEng2 + 8, pxf, sizeof(pxf));
         hit(2, pupObj2, pupEng2, nullptr, 0x2406);
@@ -693,7 +696,7 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         swCalls = 0;
         hit(6, &k, nullptr, nullptr, sizeof(k));
         int kick = 0; for (int i = 0; i < 3; ++i) if (ord[i] == 1) kick = i;
-        if (swCalls != 1 || sw[0] != (ULONG_PTR)meEng || sw[1] != (ULONG_PTR)pupObj2 || sw[3] != (ULONG_PTR)(ents + kick * 0x30)) return 645;
+        if (swCalls != 1 || sw[0] != (ULONG_PTR)pupEng2 || sw[1] != (ULONG_PTR)me || sw[3] != (ULONG_PTR)(ents + kick * 0x30)) return 645;
         M k2 = k; k2.seq = 51; k2.id = 0x9999;                                                  // no puppet for that enemy: nothing
         hit(6, &k2, nullptr, nullptr, sizeof(k2));
         if (swCalls != 1) return 646;
@@ -706,7 +709,8 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         second[0x178] = 1;                                                                     // a dead stand-in is left alone
         if (hit(14, nullptr, nullptr, nullptr, 0) != 1 || stimCalls != 1) return 648;
         std::string log = ReadShared(P(L"sandbox\\somguard.log"));
-        if (log.find("HITLOG sweep: attacker MY Talion") == std::string::npos || log.find("puppet, id 00001405), attack \"PL_Lt_Own_1\"") == std::string::npos) return 623;
+        if (log.find("HITLOG sweep: attacker MY Talion") == std::string::npos || log.find("-> target puppet (char") == std::string::npos ||
+            log.find("id 00001405), attack \"PL_Lt_Own_1\"") == std::string::npos) return 623;
         if (log.find("RAISED AN EXCEPTION; the hit relay is off") == std::string::npos || log.find("died here too (body kept)") == std::string::npos) return 624;
         return 0;
     }

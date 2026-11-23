@@ -5012,9 +5012,10 @@ void NpcJoinTick(ULONGLONG now) {
 // ---------------------------------------------------------------- hit relay (hitnet=1; phases 2-3, 2026-11-23)
 // Not shared before: the friend's hits that do not kill, the way orcs fall, and orcs fighting the friend. Every melee
 // hit goes through the attack sweep c73a60 (strings "[COMBAT|STATS]: Target can not be damaged during attack %s"); the
-// APPLYDAMAGE event (c1c780) calls it as c73a60(target engine object, attacker character, float* attacker position
-// (4b6cf0), attack record, 7bc9a0(attacker+0x910) (the current weapon's value), 0, 0, 0). From static reading only;
-// HITLOG confirms it in the game. The sweep checks alignment and immunity, applies the damage and plays the reaction
+// sweep is c73a60(ATTACKER engine object, TARGET character, float* position, attack record, weapon value (7bc9a0),
+// u8, u8, u8). Launch 79 (HITLOG) corrected the static reading, which had attacker and target the other way round:
+// the friend's "PC_Bip_SneakInstaKill_Silent_B_2" came with its own Talion's engine object first and the orc second,
+// an orc's "AI_Infantry_Melee_Front_3_LL" with the orc first; two orcs gave the same weapon value (the attacker's). The sweep checks alignment and immunity, applies the damage and plays the reaction
 // with the game's own code. The mod hooks its entry (20-byte prologue: four register spills, nothing RIP-relative).
 // Kind 0, players hit enemies:
 //  - joiner: our own Talion hits a puppet -> reliable "SDMG" to the host;
@@ -5163,18 +5164,16 @@ ULONG_PTR MyTalion() {
     return Rd(g_exeBase + kRvaPlayersBegin, &b) && b && Rd(b, &player) ? player : 0;
 }
 ULONG_PTR SecondTalion() { return (g_puppetVtRva == kRvaPlayerVtbl) ? (ULONG_PTR)g_puppetObj : 0; }
-// Network id of the synced NPC (host) / puppet (joiner) behind a target engine object; 0 if none.
-unsigned HitTargetId(ULONG_PTR tgtEng, NpcPuppet** pup) {
+// Network id of the synced NPC (host) / puppet (joiner) that is the target character; 0 if none.
+unsigned HitTargetId(ULONG_PTR tgt, NpcPuppet** pup) {
     if (pup) *pup = nullptr;
-    if (!tgtEng) return 0;
+    if (!tgt) return 0;
     if (g_npcRole == kNpcRoleJoin) {
         for (int i = 0; i < g_puppetsN; ++i)
-            if (g_puppets[i].active && g_puppets[i].eng == tgtEng) { if (pup) *pup = &g_puppets[i]; return g_puppets[i].id; }
+            if (g_puppets[i].active && (ULONG_PTR)g_puppets[i].obj == tgt) { if (pup) *pup = &g_puppets[i]; return g_puppets[i].id; }
     } else if (g_npcRole == kNpcRoleHost) {
-        for (int i = 0; i < g_hostCompsN; ++i) {   // NPCs of the last snapshot: the joiner has a puppet for them
-            ULONG_PTR npc = HostNpcById(g_hostComps[i].id), eng = 0;
-            if (npc && Rd(npc + 8, &eng) && eng == tgtEng) return g_hostComps[i].id;
-        }
+        for (int i = 0; i < g_hostCompsN; ++i)   // NPCs of the last snapshot: the joiner has a puppet for them
+            if (HostNpcById(g_hostComps[i].id) == tgt) return g_hostComps[i].id;
     }
     return 0;
 }
@@ -5201,27 +5200,25 @@ void SendHit(BYTE kind, unsigned id, AtkRec* a, BYTE b6, BYTE b7, BYTE b8) {
 }
 // Runs in the hooked sweep, before the game's own code, for every hit in this game (never for our replays). Returns
 // false if the hit must not be applied here (an enemy's hit on the second Talion: it goes to the friend instead).
-bool HitObserve(ULONG_PTR tgtEng, ULONG_PTR atk, const float* pos, ULONG_PTR rec, ULONG_PTR wv, BYTE b6, BYTE b7, BYTE b8) {
+bool HitObserve(ULONG_PTR atkEng, ULONG_PTR tgt, const float* pos, ULONG_PTR rec, ULONG_PTR wv, BYTE b6, BYTE b7, BYTE b8) {
     ++g_hitsSeen;
     char name[64];
     AtkName(rec, name, sizeof(name));
     AtkRec* a = (name[0] && strlen(name) < 60) ? AtkRemember(rec, name) : nullptr;
-    ULONG_PTR me = MyTalion(), second = SecondTalion(), secondEng = 0;
-    if (second) Rd(second + 8, &secondEng);
+    ULONG_PTR me = MyTalion(), second = SecondTalion(), atk = 0;
+    Rd(atkEng + 0x38, &atk);   // the attacker's character (engine object +0x38)
     if (atk && atk == me && a) { g_atkLastOwn = rec; strcpy_s(g_atkLastOwnName, name); }
     NpcPuppet* pup = nullptr;
-    unsigned id = HitTargetId(tgtEng, &pup);
-    unsigned atkId = (secondEng && tgtEng == secondEng) ? HostNpcIdOfChar(atk) : 0;
+    unsigned id = HitTargetId(tgt, &pup);
+    unsigned atkId = (second && tgt == second) ? HostNpcIdOfChar(atk) : 0;
     if (g_hitLogLeft > 0) {
         --g_hitLogLeft;
-        ULONG_PTR tgtObj = 0;
-        Rd(tgtEng + 0x38, &tgtObj);
         float p[3] = {};
         if (pos) SafeCopy(p, pos, sizeof(p));
-        Log(L"HITLOG sweep: attacker %s (%p%s) -> target eng %p obj %p (%s, id %08X), attack \"%S\" rec %p, pos (%.0f %.0f %.0f), weapon value %p, flags %u %u %u",
-            HitWho(atk, me, second), (void*)atk, atkId ? L", a synced NPC" : L"", (void*)tgtEng, (void*)tgtObj,
-            tgtObj == me ? L"MY Talion" : (tgtObj == second || (secondEng && tgtEng == secondEng)) ? L"SECOND Talion" : id ? (g_npcRole == kNpcRoleJoin ? L"puppet" : L"synced NPC") : L"other",
-            id, name[0] ? name : "?", (void*)rec, p[0], p[1], p[2], (void*)wv, b6, b7, b8);
+        Log(L"HITLOG sweep: attacker %s%s (eng %p, char %p) -> target %s (char %p, id %08X), attack \"%S\" rec %p, pos (%.0f %.0f %.0f), weapon value %p, flags %u %u %u",
+            HitWho(atk, me, second), atkId ? L" (a synced NPC)" : L"", (void*)atkEng, (void*)atk,
+            tgt == me ? L"MY Talion" : tgt == second ? L"SECOND Talion" : id ? (g_npcRole == kNpcRoleJoin ? L"puppet" : L"synced NPC") : L"other",
+            (void*)tgt, id, name[0] ? name : "?", (void*)rec, p[0], p[1], p[2], (void*)wv, b6, b7, b8);
     }
     if (!g_hitNet || g_hitStopped || !atk || !a) return true;
     if (atk == me && id) {   // kind 0: our Talion hit a shared enemy
@@ -5237,18 +5234,18 @@ bool HitObserve(ULONG_PTR tgtEng, ULONG_PTR atk, const float* pos, ULONG_PTR rec
     }
     return true;
 }
-unsigned HitWrap(ULONG_PTR tgtEng, ULONG_PTR atk, float* pos, ULONG_PTR rec, ULONG_PTR wv, BYTE b6, BYTE b7, BYTE b8) {
-    if (!g_hitReplaying && !HitObserve(tgtEng, atk, pos, rec, wv, b6, b7, b8)) return 0;   // reads under SEH only
-    return g_sweepTramp(tgtEng, atk, pos, rec, wv, b6, b7, b8);
+unsigned HitWrap(ULONG_PTR atkEng, ULONG_PTR tgt, float* pos, ULONG_PTR rec, ULONG_PTR wv, BYTE b6, BYTE b7, BYTE b8) {
+    if (!g_hitReplaying && !HitObserve(atkEng, tgt, pos, rec, wv, b6, b7, b8)) return 0;   // reads under SEH only
+    return g_sweepTramp(atkEng, tgt, pos, rec, wv, b6, b7, b8);
 }
 bool SafeWeaponVal(ULONG_PTR ch, ULONG_PTR* out) {
     __try { ULONG_PTR w = *(ULONG_PTR*)(ch + kCharWeaponComp); *out = w ? g_weaponValFn(w) : 0; return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
-bool SafeSweep(ULONG_PTR tgtEng, ULONG_PTR atk, float* pos, ULONG_PTR rec, ULONG_PTR wv, BYTE b6, BYTE b7, BYTE b8, unsigned* res) {
+bool SafeSweep(ULONG_PTR atkEng, ULONG_PTR tgt, float* pos, ULONG_PTR rec, ULONG_PTR wv, BYTE b6, BYTE b7, BYTE b8, unsigned* res) {
     InterlockedExchange(&g_hitReplaying, 1);
     bool ok = true;
-    __try { *res = g_sweepTramp(tgtEng, atk, pos, rec, wv, b6, b7, b8); }
+    __try { *res = g_sweepTramp(atkEng, tgt, pos, rec, wv, b6, b7, b8); }
     __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
     InterlockedExchange(&g_hitReplaying, 0);
     return ok;
@@ -5261,7 +5258,7 @@ void HandleHitMsg(const void* buf, int len) {
     bool fresh = g_hitRecvAt && now - g_hitRecvAt < kNetRestartGapMs;
     if (fresh && m.seq <= g_hitRecvSeq) return;   // reliable channel: only a restarted partner counts from 1 again
     g_hitRecvSeq = m.seq; g_hitRecvAt = now;
-    ULONG_PTR tgtEng = 0, tgtChar = 0, atk = 0;
+    ULONG_PTR tgtChar = 0, atk = 0;
     NpcPuppet* pup = nullptr;
     bool fallbackAtk = false;
     if (m.kind == kHitKindOnPartner) {
@@ -5269,7 +5266,6 @@ void HandleHitMsg(const void* buf, int len) {
         if (g_npcRole != kNpcRoleJoin) { ++g_hitsBad; return; }
         for (int i = 0; i < g_puppetsN && !pup; ++i) if (g_puppets[i].active && g_puppets[i].id == m.id) pup = &g_puppets[i];
         tgtChar = MyTalion();
-        if (tgtChar) Rd(tgtChar + 8, &tgtEng);
         BYTE ast = 0;
         if (!pup || !pup->obj || (Rd((ULONG_PTR)pup->obj + 0x178, &ast) && (ast & 1))) { ++g_hitsNoTarget; return; }   // no living puppet to hit from
         atk = (ULONG_PTR)pup->obj;
@@ -5277,10 +5273,9 @@ void HandleHitMsg(const void* buf, int len) {
         // the target here
         if (g_npcRole == kNpcRoleHost) {
             tgtChar = HostNpcById(m.id);
-            if (tgtChar) Rd(tgtChar + 8, &tgtEng);
         } else if (g_npcRole == kNpcRoleJoin) {
             for (int i = 0; i < g_puppetsN && !pup; ++i) if (g_puppets[i].active && g_puppets[i].id == m.id) pup = &g_puppets[i];
-            if (pup) { tgtChar = (ULONG_PTR)pup->obj; tgtEng = pup->eng; }
+            if (pup) tgtChar = (ULONG_PTR)pup->obj;
         }
         // the attacker here: the partner's Talion, if it can fight (combat component), else our own
         ULONG_PTR cc = 0;
@@ -5291,7 +5286,7 @@ void HandleHitMsg(const void* buf, int len) {
         }
     }
     BYTE st = 0;
-    if (!tgtEng || (Rd(tgtChar + 0x178, &st) && (st & 1))) { ++g_hitsNoTarget; return; }   // gone or dead already
+    if (!tgtChar || (Rd(tgtChar + 0x178, &st) && (st & 1))) { ++g_hitsNoTarget; return; }   // gone or dead already
     if (!atk) return;
     // the record: remembered, else looked up in the sender's category, else (kind 0 only) our own last attack
     ULONG_PTR rec = AtkFind(m.attack);
@@ -5305,7 +5300,7 @@ void HandleHitMsg(const void* buf, int len) {
     if (!SafeWeaponVal(atk, &wv)) { wv = 0; }
     if (pup && m.kind == kHitKindPlayer) pup->hitAt = now;
     unsigned res = 0;
-    if (!SafeSweep(tgtEng, atk, axf, rec, wv, m.b6, m.b7, m.b8, &res)) {
+    if (!SafeSweep(aeng, tgtChar, axf, rec, wv, m.b6, m.b7, m.b8, &res)) {
         g_hitStopped = true;
         Log(L"HITNET replaying \"%S\" on %08X RAISED AN EXCEPTION; the hit relay is off for this session", m.attack, m.id);
         return;
