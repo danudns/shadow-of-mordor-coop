@@ -3094,6 +3094,7 @@ typedef void (*RegCb_t)(CallbackBase*, int);
 typedef void (*RunCbs_t)();
 typedef unsigned long long (*CreateLobby_t)(void*, int, int);
 typedef unsigned long long (*JoinLobby_t)(void*, unsigned long long);
+typedef void (*LeaveLobby_t)(void*, unsigned long long);   // ISteamMatchmaking009 slot 15
 typedef const char* (*GetLobbyData_t)(void*, unsigned long long, const char*);
 typedef bool (*SetLobbyData_t)(void*, unsigned long long, const char*, const char*);
 void* g_mm = nullptr;                          // ISteamMatchmaking009
@@ -3180,7 +3181,16 @@ void HandleJoinRequested(const BYTE* p) {
         Log(L"LOBBY new invite from the host: joining lobby %llu (same world as before; the host's new packets are accepted)", lobby);
         return;
     }
-    if (g_lobby || g_lobbyJoinSent) return;
+    if (g_lobbyJoinSent) return;
+    // 2026-12-05 session: the friend's game had been started without the invite, so it was hosting its own lobby,
+    // and the invite accepted afterwards was dropped here WITHOUT A LOG LINE (both games played alone). Now: leave
+    // our own lobby (if nobody is in it with us) and join the host's.
+    if (g_lobby) {
+        if (g_steamPeer) { Log(L"LOBBY an invite to lobby %llu arrived, but this game is already linked with %llu; ignored", lobby, g_steamPeer); return; }
+        MmSlot<LeaveLobby_t>(15)(g_mm, g_lobby);
+        Log(L"LOBBY invite accepted while this game was hosting its own lobby %llu: left it", g_lobby);
+        g_lobby = 0;
+    }
     g_joinLobby = lobby;   // accepted an invite while already playing: join, but this game already read its own save
     g_lobbyJoinSent = true;
     MmSlot<JoinLobby_t>(14)(g_mm, lobby);
@@ -6039,7 +6049,8 @@ void Startup(HMODULE self) {
     if (g_modMode) {   // the game's install folder (the dll sits in its x64 folder)
         std::wstring d = DllDir(self);
         g_allowedRoot = Normalize(d.substr(0, d.find_last_of(L'\\')));
-        Log(L"mod mode: install %s, session %s%s", g_allowedRoot.c_str(), g_sandbox.c_str(), g_joinLobby ? L", invited (lobby from the command line)" : L"");
+        Log(L"mod mode: install %s, session %s%s", g_allowedRoot.c_str(), g_sandbox.c_str(),
+        g_joinLobby ? L", invited (lobby from the command line)" : L"; NOT started by an invite (no +connect_lobby): this game hosts");
     }
     g_sandboxNorm = Normalize(g_sandbox);
     if (g_allowedRoot.size() < 4) Fatal(kExitConfig, L"allowed_root missing");
@@ -6384,9 +6395,10 @@ EXPORT_C int SomGuardTest_SaveXfer(int op, const void* msg, int n) {
 // 2 = LobbyChatUpdate_t; 3 = read the peer.
 EXPORT_C unsigned long long SomGuardTest_Lobby(int op, void* p, unsigned long long a, unsigned long long b) {
     if (!g_testMode) return 0;
-    if (op == 0) { g_mm = p; g_steamSelf = a; g_joinLobby = b; g_steamPeer = 0; g_lobby = 0; return 1; }
+    if (op == 0) { g_mm = p; g_steamSelf = a; g_joinLobby = b; g_steamPeer = 0; g_lobby = 0; g_lobbyJoinSent = false; return 1; }
     if (op == 1) { HandleLobbyEnter((const BYTE*)p); return g_lobby; }
     if (op == 2) { HandleLobbyChat((const BYTE*)p); return g_steamPeer; }
+    if (op == 4) { HandleJoinRequested((const BYTE*)p); return g_joinLobby; }   // GameLobbyJoinRequested_t (333)
     return g_steamPeer;
 }
 // Steam transport against a fake ISteamNetworking: op 0 = set up (net, peer, channel), 1 = send buf/len

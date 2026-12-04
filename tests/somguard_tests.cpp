@@ -1081,7 +1081,23 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         // Guest: a failed enter is retried (logged; no lobby, no peer yet).
         unsigned char bad[24] = {}; memcpy(bad, &lobbyId, 8); unsigned fail = 5; memcpy(bad + 16, &fail, 4);
         if (lb(0, obj, friendId, lobbyId) != 1 || lb(1, bad, 0, 0) != 0 || lb(3, nullptr, 0, 0) != 0) return 316;
+        // Started without the invite: this game hosts its own lobby; an invite accepted then leaves it and joins the
+        // host's (2026-12-05 session: it was dropped silently and both played alone). Not while linked with someone.
+        static int leaves = 0, joins = 0; static unsigned long long leftId = 0, joinedId = 0;
+        vt[15] = (void*)+[](void*, unsigned long long id) { ++leaves; leftId = id; };
+        vt[14] = (void*)+[](void*, unsigned long long id) -> unsigned long long { ++joins; joinedId = id; return 1; };
+        const unsigned long long ownLobby = 109775241000000002ull;
+        unsigned char ownEnter[24] = {}; memcpy(ownEnter, &ownLobby, 8); memcpy(ownEnter + 16, &ok, 4);
+        hostVal.clear();
+        if (lb(0, obj, friendId, 0) != 1 || lb(1, ownEnter, 0, 0) != ownLobby) return 318;
+        unsigned char req[16] = {}; memcpy(req, &lobbyId, 8); memcpy(req + 8, &self, 8);
+        if (lb(4, req, 0, 0) != lobbyId || leaves != 1 || leftId != ownLobby || joins != 1 || joinedId != lobbyId) return 319;
+        if (lb(0, obj, friendId, 0) != 1 || lb(1, ownEnter, 0, 0) != ownLobby || lb(2, chat, 0, 0) != 0) return 320;
+        unsigned char chat2[32] = {}; memcpy(chat2, &ownLobby, 8); memcpy(chat2 + 8, &self, 8); memcpy(chat2 + 24, &st, 4);
+        if (lb(2, chat2, 0, 0) != self) return 321;                              // someone joined our own lobby
+        if (lb(4, req, 0, 0) != 0 || leaves != 1 || joins != 1) return 322;     // linked: the invite is ignored
         std::string log = ReadShared(P(L"sandbox\\somguard.log"));
+        if (log.find("hosting its own lobby") == std::string::npos || log.find("already linked") == std::string::npos) return 323;
         return log.find("LOBBY joining failed (response 5, attempt 1); trying again in 3 s") != std::string::npos ? 0 : 317;
     }
     if (name == L"steam_net") {
