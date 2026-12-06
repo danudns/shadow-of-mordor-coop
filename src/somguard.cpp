@@ -6349,7 +6349,7 @@ void Startup(HMODULE self) {
         }
         Log(L"import patches installed; exe build verified");
         // Session window: a game Steam did not start from an invite asks how to play before it reads its save.
-        if (g_modMode && !g_joinLobby && Ini(ini, L"session_ui") == L"1") {
+        if (!g_joinLobby && Ini(ini, L"session_ui") == L"1") {   // the lab copy (game mode, sandboxed saves) shows it too, for testing
             g_sessionEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             HANDLE th = g_sessionEvt ? CreateThread(nullptr, 0, SessionThread, self, 0, nullptr) : nullptr;
             if (th) { CloseHandle(th); g_sessionUi = true; Log(L"SESSION window shown: the game waits until the player chooses Play alone, Host or Join"); }
