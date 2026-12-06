@@ -519,6 +519,8 @@ unsigned RoomOwnAccount() {
 }
 extern int g_npcRole;
 extern bool g_npcNoSpawn;
+void NpcInputsHookInstall();
+bool InstallEntryHook(ULONG_PTR fn, const BYTE* prologue, int len, void* hook, void** tramp);
 enum { kSessPending = 0, kSessAlone = 1, kSessHost = 2, kSessJoin = 3 };
 volatile LONG g_sessionChoice = kSessPending;
 HWND g_sessWnd = nullptr, g_sessText = nullptr, g_sessEdit = nullptr, g_sessStatus = nullptr;
@@ -534,6 +536,7 @@ void SessionChoose(LONG c, unsigned long long host) {
         g_joinRoom = host;
         g_modRedirect = true;   // the host's world in the co-op slot; this player's real save is never written
         if (g_npcAuto) { g_npcRole = 2; g_npcNoSpawn = true; }   // kNpcRoleJoin
+        NpcInputsHookInstall();
     } else if (c == kSessAlone) g_soloOnly = true;
     else g_hostRoom = true;
     Log(L"SESSION window: %s", c == kSessJoin ? L"JOIN with a room code" : c == kSessHost ? L"HOST (room code shown)" : L"PLAY ALONE (no co-op this time)");
@@ -5347,8 +5350,9 @@ struct PupIn { ULONG_PTR comp; float move, dyaw; };
 PupIn g_pupIn[kNpcMaxPuppets] = {};
 int g_pupInN = 0;
 SRWLOCK g_pupInLock = SRWLOCK_INIT;
-CompFn_t g_animUpdTramp = nullptr;
-bool g_npcInputsHook = false;
+typedef ULONG_PTR (*AnimUpd_t)(void*);   // 7a0940 returns a value (launch 83 exited at 17 s with a void wrapper)
+AnimUpd_t g_animUpdTramp = nullptr;
+bool g_npcInputsHook = false, g_npcInputsHookWanted = false;
 volatile LONG g_pupInApplied = 0, g_pupInOverwritten = 0;
 const BYTE kAnimUpdPrologue[21] = {0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x53, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0x90,
                                    0x48, 0x81, 0xEC, 0x70, 0x01, 0x00, 0x00};
@@ -5365,9 +5369,16 @@ void PupInApply(ULONG_PTR comp) {
     if (SafeGetPair(comp, lh, &cm, &cd) && (fabsf(cm - move) > 1e-3f || fabsf(cd - dyaw) > 1e-3f)) InterlockedIncrement(&g_pupInOverwritten);
     if (SafeSetPair(comp, lh, move, dyaw)) InterlockedIncrement(&g_pupInApplied);
 }
-void AnimUpdWrap(void* comp) {
+ULONG_PTR AnimUpdWrap(void* comp) {
     if (g_npcInputsHook && g_pupInN && g_paramSet) PupInApply((ULONG_PTR)comp);
-    g_animUpdTramp(comp);
+    return g_animUpdTramp(comp);
+}
+// Only the joining game needs it: installed at start for an invited / lab joiner, or when the player picks Join.
+void NpcInputsHookInstall() {
+    if (!g_npcInputsHookWanted || g_npcInputsHook || !g_exeBase) return;
+    g_paramFind = (ParamFind_t)(g_exeBase + kRvaParamFind); g_paramGet = (ParamGet_t)(g_exeBase + kRvaParamGet); g_paramSet = (ParamSet_t)(g_exeBase + kRvaParamSet);
+    g_npcInputsHook = InstallEntryHook(g_exeBase + kRvaAnimUpdate, kAnimUpdPrologue, 21, (void*)&AnimUpdWrap, (void**)&g_animUpdTramp);
+    Log(L"NPCSYNC orc inputs at animation time: %s", g_npcInputsHook ? L"hook on 7a0940 installed" : L"NOT enabled (hook not installed)");
 }
 void NpcJoinTick(ULONGLONG now) {
     if (g_npcInputsHook) {   // the values the hook applies at animation time
@@ -6944,10 +6955,9 @@ void Startup(HMODULE self) {
                 }
                 if (g_tagSkipN) Log(L"TAG switches not set on the second Talion: %s", sk.c_str());
                 if (Ini(ini, L"second_enter") == L"1") { g_secondEnter = true; g_findNodeFn = (FindNode_t)(g_exeBase + kRvaFindNode); Log(L"SECONDENTER on (lab experiment): the second Talion is teleported in place / given the Teleport node"); }
-                if (Ini(ini, L"npc_inputs_hook") == L"1") {   // any role: a room join becomes the joiner only after the window
-                    g_paramFind = (ParamFind_t)(g_exeBase + kRvaParamFind); g_paramGet = (ParamGet_t)(g_exeBase + kRvaParamGet); g_paramSet = (ParamSet_t)(g_exeBase + kRvaParamSet);
-                    g_npcInputsHook = InstallEntryHook(g_exeBase + kRvaAnimUpdate, kAnimUpdPrologue, 21, (void*)&AnimUpdWrap, (void**)&g_animUpdTramp);
-                    Log(L"NPCSYNC orc inputs at animation time: %s", g_npcInputsHook ? L"hook on 7a0940 installed" : L"NOT enabled (hook not installed)");
+                if (Ini(ini, L"npc_inputs_hook") == L"1") {   // joiner only; a room join becomes the joiner after the window
+                    g_npcInputsHookWanted = true;
+                    if (g_npcRole == kNpcRoleJoin) NpcInputsHookInstall();
                 }
                 if (Ini(ini, L"npc_clips") == L"0") { g_npcClips = false; Log(L"NPCSYNC orc clips off (npc_clips=0)"); }
             }
