@@ -8,6 +8,8 @@ What it does
   Enemies (TEST): the roaming orcs, wargs and prisoners are the HOST's. The friend's game spawns none
   of its own and shows the host's near either player, moving where they move; when the host kills
   one it disappears for the friend too.
+  Movement (TEST): the friend's Talion also crouches and sneaks, climbs, jumps, leaps, runs along walls
+  and railings, hangs from ledges and lands as the friend does.
   Hits (TEST): every hit either player lands on one of those enemies is replayed on the other
   player's copy of it with the game's own damage code, so staggers, health and deaths match and
   killed orcs fall on both screens. If the friend's kill still gets ahead of the host, the host's

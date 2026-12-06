@@ -743,6 +743,35 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         doexit(0x51, 0, 0);                    // full exit with the controller: ExitProcess(0x51), never returns
         return 712;
     }
+    if (name == L"input_net") {
+        // SINP: size and count rules, finite values; the receiver keeps the newest value per input and drops
+        // camera / target / movement inputs (their hashes come from the game's IDS table, identity here).
+        auto in = (LONG_PTR (*)(int, void*, int))GetProcAddress(g, "SomGuardTest_InputNet");
+        if (!in) return 750;
+        BYTE* base = (BYTE*)VirtualAlloc(nullptr, 0x13BAD70 + 0x100, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!base) return 751;
+        for (int i = 0; i < 256; ++i) base[0x13BAD70 + i] = (BYTE)i;
+        auto ids = [](const char* t) { unsigned h = 0; for (; *t; ++t) h = h * 0x397 + (unsigned)(int)(signed char)*t; return h; };
+        in(2, base, 0);
+        #pragma pack(push, 1)
+        struct E { unsigned h; float v; };
+        struct M { char m[4]; unsigned seq; unsigned short count, pad; E e[3]; };
+        #pragma pack(pop)
+        M m{}; memcpy(m.m, "SINP", 4); m.seq = 1; m.count = 3;
+        m.e[0] = {0x11111111u, 2.5f}; m.e[1] = {ids("CameraDeltaYaw"), 1.0f}; m.e[2] = {ids("RawMoveMag"), 1.0f};
+        if (in(0, &m, sizeof(m)) != 1) return 752;
+        if (in(0, &m, sizeof(m) - 1) != 0) return 753;                                 // length does not match the count
+        M b = m; b.count = 0; if (in(0, &b, 12) != 0) return 754;
+        b = m; b.e[0].v = INFINITY; if (in(0, &b, sizeof(b)) != 0) return 755;
+        b = m; b.seq = 0; if (in(0, &b, sizeof(b)) != 0) return 756;
+        if (in(1, &m, sizeof(m)) != 1) return 757;                                      // camera and movement inputs dropped
+        if (in(3, nullptr, 0x11111111) != 2500 || in(3, nullptr, (int)ids("CameraDeltaYaw")) != -1) return 758;
+        M m2 = m; m2.seq = 2; m2.count = 1; m2.e[0] = {0x11111111u, -4.0f};
+        if (in(1, &m2, 12 + 8) != 1 || in(3, nullptr, 0x11111111) != -4000) return 759;   // newest value wins
+        M m3 = m2; m3.e[0].v = 9.0f;                                                   // same seq again: dropped
+        if (in(1, &m3, 12 + 8) != 1 || in(3, nullptr, 0x11111111) != -4000) return 760;
+        return 0;
+    }
     if (name == L"session_check") {
         auto sp = (int (*)(const void*, int))GetProcAddress(g, "SomGuardTest_SessParse");
         if (!sp) return 560;
@@ -1668,6 +1697,7 @@ int wmain(int argc, wchar_t** argv) {
         {L"save_xfer", 0, [] { return true; }, false},
         {L"lobby", 0, [] { return true; }, false},
         {L"room", 0, [] { return true; }, false},
+        {L"input_net", 0, [] { return true; }, false},
         {L"layer_log", 0, [] { return true; }, false},
         {L"anim_mirror", 0, [] { return true; }, false},
         {L"play_log", 0, [] { return true; }, false},

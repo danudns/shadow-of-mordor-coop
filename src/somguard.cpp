@@ -3815,6 +3815,7 @@ void HandleNpcAnim(const void* buf, int len);
 void HandleNpcKill(const void* buf, int len);
 void HandleSessCheck(const void* buf, int len);
 void HandleHitMsg(const void* buf, int len);
+void HandleInputMsg(const void* buf, int len);
 void HitStatLine();
 void HandleAnimMsg(const void* buf, int len) {
     AnimMsg m;
@@ -3859,7 +3860,8 @@ void NetTick() {
         if (n == 132 && memcmp(buf, "SNAN", 4) == 0) { HandleNpcAnim(buf, n); continue; }                      // host's orc animation (UDP)
         if (n == 12 && memcmp(buf, "SKIL", 4) == 0) { HandleNpcKill(buf, n); continue; }                       // the friend killed a puppet (UDP)
         if (n >= 40 && memcmp(buf, "SCHK", 4) == 0) { HandleSessCheck(buf, n); continue; }                     // session check (UDP)
-        if (n == 80 && memcmp(buf, "SDMG", 4) == 0) { HandleHitMsg(buf, n); continue; }                        // the partner's hit (UDP)
+        if (n == 80 && memcmp(buf, "SDMG", 4) == 0) { HandleHitMsg(buf, n); continue; }
+        if (n >= 12 && memcmp(buf, "SINP", 4) == 0) { HandleInputMsg(buf, n); continue; }   // the partner's graph inputs (UDP)                        // the partner's hit (UDP)
         if (n == (int)sizeof(AnimMsg) && memcmp(buf, "SANM", 4) == 0) { HandleAnimMsg(buf, n); continue; }   // loopback attack message
         if (n == (int)sizeof(SwordMsg) && memcmp(buf, "SSWD", 4) == 0) { HandleSwordMsg(buf, n); continue; }   // loopback sword message
         if (n == (int)sizeof(TagMsg) && memcmp(buf, "STAG", 4) == 0) { HandleTagMsg(buf, n); continue; }       // loopback graph switch
@@ -3879,6 +3881,7 @@ void NetTick() {
             if (n == 12 && memcmp(ab, "SKIL", 4) == 0) { HandleNpcKill(ab, n); continue; }
             if (n >= 40 && memcmp(ab, "SCHK", 4) == 0) { HandleSessCheck(ab, n); continue; }
             if (n == 80 && memcmp(ab, "SDMG", 4) == 0) { HandleHitMsg(ab, n); continue; }
+            if (n >= 12 && memcmp(ab, "SINP", 4) == 0) { HandleInputMsg(ab, n); continue; }
             if (n == (int)sizeof(SwordMsg)) HandleSwordMsg(ab, n); else if (n == (int)sizeof(TagMsg)) HandleTagMsg(ab, n);
             else if (n == 72) HandleAssetMsg(ab, n); else HandleAnimMsg(ab, n);
         }
@@ -4161,7 +4164,7 @@ constexpr ULONG_PTR kRvaPlayAsset = 0x79F9B0;
 typedef ULONG_PTR (*PlayAsset_t)(void*, void*, char, void*);
 PlayAsset_t g_assetTramp = nullptr;
 bool g_assetMirror = false, g_assetNet = false, g_assetStopped = false;
-constexpr int kAssetMaxPrefixes = 12;   // asset_prefixes=a,b,c (2026-11-22: "sync as many animations as possible")
+constexpr int kAssetMaxPrefixes = 40;   // asset_prefixes=a,b,c (2026-11-22: "sync as many animations as possible")
 char g_assetPrefixes[kAssetMaxPrefixes][32] = {"WeaponSheathe"};
 int g_assetPrefixN = 1;
 typedef const char* (*AssetName_t)(void*);
@@ -4284,11 +4287,59 @@ ULONG_PTR AssetWrap(void* comp, void* action, char flag, void* out) {
     else if (r && comp && g_npcAnim) NpcAnimNoteAsset((ULONG_PTR)comp);
     return r;
 }
+// Clip by name (2026-12-07 session: the partner's climbs, jumps and landings came "not seen on this side yet" and
+// were dropped, because a clip could only be replayed from a copy of the action this player's own Talion had
+// played). The game builds a clip request by name itself (456930, weapon sheathe): 791d90(action, component, name)
+// (vtable exe+13BAC20, +0x50 a reference-counted part; it looks the name up with 7864a0) then 79f9b0(component,
+// action, 1, 0), then releases +0x50 (count at +8, vtable slot 1 at zero). Done the same way on the second Talion.
+typedef void* (*ClipByName_t)(void*, void*, const char*);
+typedef void* (*FindNode_t)(void*, const char*);
+constexpr ULONG_PTR kRvaClipByName = 0x791D90, kRvaFindNode = 0x7864A0;
+ClipByName_t g_clipByNameFn = nullptr;
+FindNode_t g_findNodeFn = nullptr;
+LONG g_assetByName = 0, g_assetNoNode = 0;
+// 1 played, 0 the graph has no clip of that name, -1 exception.
+int SafeClipByName(ULONG_PTR comp, const char* name, ULONG_PTR* res) {
+    __try {
+        if (!g_clipByNameFn || !g_findNodeFn || !g_assetTramp) return 0;
+        if (!g_findNodeFn((void*)comp, name)) return 0;
+        alignas(16) BYTE act[0x100] = {};
+        g_clipByNameFn(act, (void*)comp, name);
+        ULONG_PTR asset = *(ULONG_PTR*)(act + 0x60);
+        *res = asset ? g_assetTramp((void*)comp, act, 1, nullptr) : 0;
+        ULONG_PTR part = *(ULONG_PTR*)(act + 0x50);
+        if (part) {
+            int* cnt = (int*)(part + 8);
+            if (--*cnt == 0) { typedef void (*Rel_t)(ULONG_PTR); ((Rel_t)(*(ULONG_PTR**)part)[1])(part); }
+        }
+        return asset ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+// The partner's clip on the second Talion, built by name; false if this graph has no such clip.
+bool AssetReplayByName(const char* name) {
+    ULONG_PTR second = AnimCompOf((ULONG_PTR)g_puppetObj);
+    if (g_assetStopped || !second) return false;
+    ULONG_PTR res = 0;
+    InterlockedIncrement(&g_assetBusy);
+    int r = SafeClipByName(second, name, &res);
+    InterlockedDecrement(&g_assetBusy);
+    if (r < 0) { g_assetStopped = true; Log(L"ASSETNET playing \"%S\" by name on the second Talion RAISED AN EXCEPTION; stopped", name); return true; }
+    if (r == 0) { LONG k = ++g_assetNoNode; if (k <= 20) Log(L"ASSETNET \"%S\": no clip of that name in the second Talion's graph", name); return false; }
+    LONG n = ++g_assetByName;
+    if (strncmp(name, "WeaponSheathe", 13) == 0) g_swordHoldDrawUntil = GetTickCount64() + 2000;
+    if (n <= 100 || n % 50 == 0) Log(L"ASSETNET #%ld \"%S\" played by name on the second Talion -> %Iu", n, name, res);
+    return true;
+}
 void HandleAssetMsg(const void* buf, int len) {
     AssetMsg m;
     if (!ParseAssetMsg(buf, len, g_assetRecvSeq, &m)) { ++g_animBad; return; }
     g_assetRecvSeq = m.seq;
     AssetSeen* seen = AssetLookup(m.name);
+    if (g_clipByNameFn) {   // the game's own way first; the remembered copy only if the graph has no such name
+        ULONGLONG t = GetTickCount64();
+        if (seen && seen->lastPlayed && t - seen->lastPlayed < 250) { ++g_assetThrottled; return; }
+        if (AssetReplayByName(m.name)) { if (seen) seen->lastPlayed = t; return; }
+    }
     if (!seen || !seen->haveData) {
         LONG n = ++g_assetMissing;
         if (n <= 20) Log(L"ASSETNET \"%S\" from the partner: not seen on this side yet, not played", m.name);
@@ -4423,7 +4474,9 @@ const DWORD kLocoHashes[] = {0x0B231717, 0x0B43FE2C, 0x73DAC10A, 0x691BE69E, 0x5
 bool SafeParamSet(ULONG_PTR comp, ULONG_PTR e, float v) {
     __try { g_paramSet((void*)comp, (void*)e, v, 1); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+void InputNetTick();   // input net section (below the hit relay)
 void InputMirrorTick() {
+    InputNetTick();
     if (!g_inputMirror || !g_paramGet || !g_paramSet || !g_exeBase) return;
     ULONG_PTR real = AnimCompOf(RealPlayer()), second = AnimCompOf((ULONG_PTR)g_puppetObj);
     if (!real || !second || real == second) return;
@@ -4696,7 +4749,11 @@ enum { kNpcRoleOff = 0, kNpcRoleHost = 1, kNpcRoleJoin = 2 };
 int g_npcRole = kNpcRoleOff;
 constexpr float kNpcSyncRange = 6000.0f;     // 60 m (1 unit ~ 1 cm)
 constexpr int kNpcMaxPerSnap = 40, kNpcSpawnsPerTick = 4, kNpcMaxPuppets = 64;
-constexpr ULONGLONG kNpcLostMs = 1500;
+// 2026-12-07 session: orcs disappeared and came back on the friend's screen. An NPC walking around the 60 m edge (or
+// past the 40 nearest) left the stream and its puppet was removed after 1.5 s. Now one already sent stays in up to
+// 75 m (kept ahead of new ones in the 40), and the joiner waits 4 s before removing a puppet that is not dead.
+constexpr ULONGLONG kNpcLostMs = 4000;
+constexpr float kNpcKeepRange = 7500.0f;   // 75 m
 // Launch 71: a killed orc stays in the host's NPC table as a body, so its puppet stayed "alive". Entry flags bit 0 =
 // dead (character+0x178 & 1, the game's IsDead); the joiner hides that puppet at once (a death animation needs the
 // damage path of phase 2). Health is character+0x164 / +0x160 (GetHealthPct, 7c6820).
@@ -4775,6 +4832,9 @@ int BuildNpcSnapshot(BYTE* out, int cap, const float* me, const float* partner, 
     struct Cand { NpcSnapEntry e; float d; };
     Cand c[128];
     int nc = 0;
+    unsigned prev[128];
+    int prevN = g_hostCompsN < 128 ? g_hostCompsN : 128;
+    for (int i = 0; i < prevN; ++i) prev[i] = g_hostComps[i].id;
     g_hostCompsN = 0;
     DWORD capT = 0;
     if (!Rd(g_exeBase + kRvaNpcTableCap, &capT) || capT > 1024) capT = 0;
@@ -4788,10 +4848,13 @@ int BuildNpcSnapshot(BYTE* out, int cap, const float* me, const float* partner, 
         if (t < 0 || !Rd(npc + 8, &eng) || !ReadXf(eng, xf)) continue;
         float dx = xf[0] - me[0], dy = xf[1] - me[1], dz = xf[2] - me[2], d = sqrtf(dx * dx + dy * dy + dz * dz);
         if (havePartner) { dx = xf[0] - partner[0]; dy = xf[1] - partner[1]; dz = xf[2] - partner[2]; float d2 = sqrtf(dx * dx + dy * dy + dz * dz); if (d2 < d) d = d2; }
-        if (d > kNpcSyncRange || nc >= 128) continue;
+        unsigned id = (unsigned)i | (g_slotGen[i] << 10);
+        bool wasSent = false;
+        for (int q = 0; q < prevN && !wasSent; ++q) wasSent = prev[q] == id;
+        if (d > (wasSent ? kNpcKeepRange : kNpcSyncRange) || nc >= 128) continue;
         Cand& k = c[nc++];
         memset(&k.e, 0, sizeof(k.e));
-        k.e.id = (unsigned)i | (g_slotGen[i] << 10);
+        k.e.id = id;
         k.e.type = (BYTE)t;
         ULONG_PTR comp = 0;
         if (Rd(npc + 0xC38, &comp) && comp) {
@@ -4810,7 +4873,7 @@ int BuildNpcSnapshot(BYTE* out, int cap, const float* me, const float* partner, 
         if (Rd(npc + 0x178, &st) && (st & 1)) k.e.flags |= kNpcFlagDead;   // CCharacter.IsDead (7cacb0): character+0x178 bit 0
         memcpy(k.e.pos, xf, 12);
         k.e.yaw = YawRad(xf + 3);
-        k.d = d;
+        k.d = wasSent ? d * 0.5f : d;   // already shown: sorted ahead of new ones for the 40 places
     }
     for (int a = 1; a < nc; ++a) for (int b = a; b > 0 && c[b].d < c[b - 1].d; --b) { Cand t = c[b]; c[b] = c[b - 1]; c[b - 1] = t; }
     int count = nc < kNpcMaxPerSnap ? nc : kNpcMaxPerSnap;
@@ -5609,6 +5672,148 @@ void AiSeenTick(ULONGLONG now) {
     if (first || ids[0] != g_aiSeenLastIds[0] || ids[1] != g_aiSeenLastIds[1]) {
         if (g_aiSeenLogs++ < 20) AiSeenLogState(L"after", second, L"the friend's Talion");
         g_aiSeenLastIds[0] = ids[0]; g_aiSeenLastIds[1] = ids[1];
+    }
+}
+
+// ---------------------------------------------------------------- input net (inputnet=1, 2026-12-07)
+// Session: after crouching (Ctrl) the partner's Talion stood frozen in idle while the partner moved. Only three
+// movement inputs (RawMoveMag, DeltaYaw, Game_SmoothedVelocity) were sent; the graph has ~500 named number inputs
+// (component+0x3258 {+0x28 count, +0x38 entries of 0x30 bytes, hash at +0x28}, the same table for both Talions and
+// both games), and crouched, falling and traversal movement read others. Now every input of our Talion that changed
+// goes to the partner ("SINP" {magic, u32 seq, u16 count, u16 pad, count x {u32 hash, f32 value}}, count <= 64,
+// reliable channel 9, at most 20 per second), and every 3 s all non-zero ones again. The receiver keeps the newest
+// value per input and sets it on the second Talion every frame (77b1c0), by hash. Not sent: the three movement
+// inputs (packet v2 has them) and camera / combat-target inputs (they describe the sender's own screen).
+#pragma pack(push, 1)
+struct InputEntry { unsigned hash; float value; };
+struct InputHdr { char magic[4]; unsigned seq; unsigned short count, pad; };
+#pragma pack(pop)
+static_assert(sizeof(InputHdr) == 12 && sizeof(InputEntry) == 8, "input message layout");
+constexpr int kInputMaxPerMsg = 64;
+bool g_inputNet = false, g_inputNetStopped = false;
+float g_inSent[kMaxParams];
+bool g_inSentValid[kMaxParams] = {};
+unsigned g_inSkip[32] = {};
+int g_inSkipN = 0;
+bool g_inSkipReady = false;
+unsigned g_inSendSeq = 0, g_inRecvSeq = 0;
+ULONGLONG g_inNextSend = 0, g_inNextFull = 0, g_inRecvAt = 0;
+struct InputWant { unsigned hash; float value; };
+InputWant g_inWant[kMaxParams];
+int g_inWantN = 0;
+LONG g_inMsgsSent = 0, g_inMsgsGood = 0, g_inMsgsBad = 0, g_inSets = 0;
+ULONGLONG g_inNextStat = 0;
+bool InputSkipped(unsigned h) {
+    if (!g_inSkipReady) {
+        static const char* const names[] = {"RawMoveMag", "DeltaYaw", "Game_SmoothedVelocity", "CameraDeltaYaw", "CameraYawMinusPlayerYaw",
+            "PlayerCameraDeltaYaw", "RawCameraMag", "Game_CameraPitch", "Game_CombatTargetObject", "Game_CombatMountTargetObject",
+            "Game_CombatTargetDeltaY", "Game_CombatTargetDeltaYaw", "Game_CombatTargetRot", "Game_CombatTargetPos", "LastSpike"};
+        for (auto n : names) { unsigned x = 0; if (g_inSkipN < 32 && IdsHash(n, &x)) g_inSkip[g_inSkipN++] = x; }
+        g_inSkipReady = true;
+    }
+    for (int i = 0; i < g_inSkipN; ++i) if (g_inSkip[i] == h) return true;
+    return false;
+}
+bool InputTable(ULONG_PTR comp, ULONG_PTR* arr, int* count) {
+    ULONG_PTR t = 0;
+    if (!comp || !Rd(comp + 0x3258, &t) || !t || !Rd(t + 0x28, count) || !Rd(t + 0x38, arr) || !*arr || *count <= 0) return false;
+    if (*count > kMaxParams) *count = kMaxParams;
+    return true;
+}
+void InputSendBatch(const InputEntry* e, int n) {
+    if (n <= 0) return;
+    BYTE buf[sizeof(InputHdr) + kInputMaxPerMsg * sizeof(InputEntry)];
+    InputHdr h{};
+    memcpy(h.magic, "SINP", 4);
+    h.seq = ++g_inSendSeq;
+    h.count = (unsigned short)n;
+    memcpy(buf, &h, sizeof(h));
+    memcpy(buf + sizeof(h), e, n * sizeof(InputEntry));
+    int len = (int)(sizeof(h) + n * sizeof(InputEntry));
+    if (g_netSteam) SafeSteamSendOn(buf, (unsigned)len, 2, kAnimChannel);
+    else NetSendRaw(buf, len);
+    ++g_inMsgsSent;
+}
+bool ParseInputMsg(const void* buf, int len, InputHdr* h) {
+    if (len < (int)sizeof(InputHdr)) return false;
+    memcpy(h, buf, sizeof(*h));
+    if (memcmp(h->magic, "SINP", 4) != 0 || h->seq == 0 || h->count == 0 || h->count > kInputMaxPerMsg || len != (int)(sizeof(InputHdr) + h->count * sizeof(InputEntry))) return false;
+    for (int i = 0; i < h->count; ++i) {
+        InputEntry e;
+        memcpy(&e, (const BYTE*)buf + sizeof(InputHdr) + i * sizeof(InputEntry), sizeof(e));
+        if (!isfinite(e.value) || fabsf(e.value) > 1e7f) return false;
+    }
+    return true;
+}
+void HandleInputMsg(const void* buf, int len) {
+    if (!g_inputNet || g_inputNetStopped) return;
+    InputHdr h;
+    if (!ParseInputMsg(buf, len, &h)) { ++g_inMsgsBad; return; }
+    ULONGLONG now = GetTickCount64();
+    if (g_inRecvAt && now - g_inRecvAt < kNetRestartGapMs && h.seq <= g_inRecvSeq) return;
+    g_inRecvSeq = h.seq; g_inRecvAt = now; ++g_inMsgsGood;
+    for (int i = 0; i < h.count; ++i) {
+        InputEntry e;
+        memcpy(&e, (const BYTE*)buf + sizeof(InputHdr) + i * sizeof(InputEntry), sizeof(e));
+        if (InputSkipped(e.hash)) continue;
+        int k = 0;
+        while (k < g_inWantN && g_inWant[k].hash != e.hash) ++k;
+        if (k == g_inWantN) { if (g_inWantN >= kMaxParams) continue; ++g_inWantN; }
+        g_inWant[k].hash = e.hash; g_inWant[k].value = e.value;
+    }
+}
+void InputNetTick() {
+    if (!g_inputNet || g_inputNetStopped || !g_paramGet || !g_paramSet || !g_exeBase || !g_netEnabled || g_netDone) return;
+    ULONG_PTR real = AnimCompOf(RealPlayer()), second = AnimCompOf((ULONG_PTR)g_puppetObj);
+    ULONGLONG now = GetTickCount64();
+    ULONG_PTR arr = 0;
+    int count = 0;
+    // send: our Talion's inputs that changed (all non-zero ones every 3 s)
+    bool linked = g_netSteam ? (g_steamNet && g_steamPeer) : g_netSock != INVALID_SOCKET;
+    if (linked && real && now >= g_inNextSend && InputTable(real, &arr, &count)) {
+        g_inNextSend = now + 50;
+        bool full = now >= g_inNextFull;
+        if (full) g_inNextFull = now + 3000;
+        InputEntry batch[kInputMaxPerMsg];
+        int n = 0;
+        for (int i = 0; i < count; ++i) {
+            ULONG_PTR e = arr + (ULONG_PTR)i * 0x30;
+            unsigned hsh = 0;
+            float v = 0;
+            if (!Rd(e + 0x28, &hsh) || InputSkipped(hsh)) continue;
+            if (!SafeParamGet(real, e, &v)) { g_inputNetStopped = true; Log(L"INPUTNET reading input #%d RAISED AN EXCEPTION; stopped", i); return; }
+            if (!isfinite(v)) continue;
+            bool changed = !g_inSentValid[i] || fabsf(v - g_inSent[i]) > 1e-4f;
+            if (!changed && !(full && v != 0.0f)) continue;
+            g_inSent[i] = v; g_inSentValid[i] = true;
+            batch[n].hash = hsh; batch[n].value = v;
+            if (++n == kInputMaxPerMsg) { InputSendBatch(batch, n); n = 0; }
+        }
+        InputSendBatch(batch, n);
+    }
+    // apply: the partner's newest values on the second Talion, every frame (its own graph may move them)
+    if (second && g_inWantN && now - g_inRecvAt < 5000 && InputTable(second, &arr, &count)) {
+        for (int k = 0; k < g_inWantN; ++k) {
+            int lo = 0, hi = count - 1;   // entries are sorted by hash (7864a0 searches the same way)
+            ULONG_PTR e = 0;
+            while (lo <= hi) {
+                int mid = (lo + hi) / 2;
+                unsigned hm = 0;
+                if (!Rd(arr + (ULONG_PTR)mid * 0x30 + 0x28, &hm)) break;
+                if (hm == g_inWant[k].hash) { e = arr + (ULONG_PTR)mid * 0x30; break; }
+                if (g_inWant[k].hash < hm) hi = mid - 1; else lo = mid + 1;
+            }
+            if (!e) continue;
+            float cur = 0;
+            if (!SafeParamGet(second, e, &cur)) { g_inputNetStopped = true; Log(L"INPUTNET reading the second Talion's input RAISED AN EXCEPTION; stopped"); return; }
+            if (cur == g_inWant[k].value) continue;
+            if (!SafeParamSet(second, e, g_inWant[k].value)) { g_inputNetStopped = true; Log(L"INPUTNET setting input %08X RAISED AN EXCEPTION; stopped", g_inWant[k].hash); return; }
+            ++g_inSets;
+        }
+    }
+    if (now >= g_inNextStat) {
+        g_inNextStat = now + 20000;
+        Log(L"INPUTNET %ld messages sent, %ld received (%ld rejected), %d partner inputs known, %ld values set on the second Talion", g_inMsgsSent, g_inMsgsGood, g_inMsgsBad, g_inWantN, g_inSets);
     }
 }
 
@@ -6450,6 +6655,8 @@ void Startup(HMODULE self) {
                         }
                     }
                     g_assetNameFn = (AssetName_t)(g_exeBase + kRvaAssetName);
+                    g_clipByNameFn = (ClipByName_t)(g_exeBase + kRvaClipByName);
+                    g_findNodeFn = (FindNode_t)(g_exeBase + kRvaFindNode);
                     if (InstallEntryHook(g_exeBase + kRvaPlayAsset, kAssetPrologue, 19, (void*)&AssetWrap, (void**)&g_assetTramp)) {
                         g_assetMirror = Ini(ini, L"assetmirror") == L"1";
                         g_assetNet = Ini(ini, L"assetnet") == L"1";
@@ -6495,6 +6702,12 @@ void Startup(HMODULE self) {
             }
             if (Ini(ini, L"aiseen") == L"1" && g_npcRole == kNpcRoleHost) { g_aiSeen = true; Log(L"AISEEN on (CHANGES the game): the friend's Talion is entered into the world for the AI (state 2, stimuli)"); }
             if (Ini(ini, L"npc_nospawn") == L"1") { g_npcNoSpawn = true; Log(L"NPCPROBE no-spawn on (CHANGES the game): population NPC spawns are skipped, their arguments recorded"); }
+            if (Ini(ini, L"inputnet") == L"1") {
+                g_inputNet = true;
+                g_paramGet = (ParamGet_t)(g_exeBase + kRvaParamGet);
+                g_paramSet = (ParamSet_t)(g_exeBase + kRvaParamSet);
+                Log(L"INPUTNET on: this Talion's changed graph inputs go to the partner; theirs are set on the second Talion");
+            }
             if (Ini(ini, L"inputmirror") == L"1") {
                 g_inputMirror = true;
                 g_paramGet = (ParamGet_t)(g_exeBase + kRvaParamGet);
@@ -6860,6 +7073,18 @@ EXPORT_C int SomGuardTest_Quit(void* fn, ULONG_PTR ctrl) {
     g_slotCtrl = ctrl;
     g_quitClean = InstallEntryHook((ULONG_PTR)fn, kDoExitPrologue, 15, (void*)&DoExitWrap, (void**)&g_doExitTramp);
     return g_quitClean ? 1 : 0;
+}
+// Input net: op 0 parse (p, n) -> 1/0; op 1 handle (p, n) -> partner inputs known; op 2 set fake base p (IDS table)
+// and on; op 3 the value wanted for hash n -> value * 1000 (or -1).
+EXPORT_C LONG_PTR SomGuardTest_InputNet(int op, void* p, int n) {
+    if (!g_testMode) return -1;
+    switch (op) {
+    case 0: { InputHdr h; return ParseInputMsg(p, n, &h) ? 1 : 0; }
+    case 1: HandleInputMsg(p, n); return g_inWantN;
+    case 2: g_exeBase = (ULONG_PTR)p; g_inputNet = true; g_inputNetStopped = false; g_idsTabOk = false; g_inSkipReady = false; g_inSkipN = 0; g_inWantN = 0; g_inRecvAt = 0; return 1;
+    case 3: for (int k = 0; k < g_inWantN; ++k) if (g_inWant[k].hash == (unsigned)n) return (LONG_PTR)(g_inWant[k].value * 1000.0f); return -1;
+    }
+    return -2;
 }
 // Enemy sync: build one host snapshot against a fake image base; types come from NpcHostNoteSpawn.
 EXPORT_C int SomGuardTest_NpcSnapBuild(void* fakeBase, void** npcs, void** tmpls, int n, const float* me, BYTE* out, int cap) {
