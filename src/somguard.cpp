@@ -524,6 +524,7 @@ volatile LONG g_sessionChoice = kSessPending;
 HWND g_sessWnd = nullptr, g_sessText = nullptr, g_sessEdit = nullptr, g_sessStatus = nullptr;
 HWND g_sessBtn[6] = {};   // 0 alone, 1 host, 2 join, 3 copy, 4 continue, 5 ok
 wchar_t g_sessCode[9] = {};
+int g_sessMode = 0;   // what the window shows (Enter picks the matching action)
 enum { kIdAlone = 101, kIdHost, kIdJoin, kIdCopy, kIdContinue, kIdOk, kIdEdit };
 constexpr UINT kSessMsgStatus = WM_APP + 1, kSessMsgDone = WM_APP + 2;
 // The choice; applied before the event lets the game's thread go on.
@@ -547,6 +548,7 @@ void SessCopyCode(HWND w) {
     CloseClipboard();
 }
 void SessShow(int mode) {   // 0 choose, 1 host code, 2 joining, 3 finished (ok button)
+    g_sessMode = mode;
     int show[6] = {mode == 0, mode == 0, mode == 0, mode == 1, mode == 1, mode == 3};
     for (int i = 0; i < 6; ++i) ShowWindow(g_sessBtn[i], show[i] ? SW_SHOW : SW_HIDE);
     ShowWindow(g_sessEdit, mode == 0 ? SW_SHOW : SW_HIDE);
@@ -554,6 +556,14 @@ void SessShow(int mode) {   // 0 choose, 1 host code, 2 joining, 3 finished (ok 
 LRESULT CALLBACK SessWndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
     case WM_COMMAND:
+        // Enter (IDOK): no default button (lab run 81: Enter after typing a code pressed "Host"); act on what is shown.
+        if (LOWORD(wp) == IDOK) {
+            if (g_sessMode == 0) { if (GetWindowTextLengthW(g_sessEdit) > 0) SendMessageW(w, WM_COMMAND, kIdJoin, 0); return 0; }
+            if (g_sessMode == 1) { SendMessageW(w, WM_COMMAND, kIdContinue, 0); return 0; }
+            if (g_sessMode == 3) { SendMessageW(w, WM_COMMAND, kIdOk, 0); return 0; }
+            return 0;
+        }
+        if (LOWORD(wp) == IDCANCEL) return 0;   // Esc does not choose anything
         switch (LOWORD(wp)) {
         case kIdAlone: SessionChoose(kSessAlone, 0); DestroyWindow(w); return 0;
         case kIdHost: {
@@ -626,15 +636,16 @@ DWORD WINAPI SessionThread(void* mod) {
     };
     g_sessText = mk(L"STATIC", L"Play together? Host a game, or join a friend with their room code.", 0, 16, 14, 480, 60, 0);
     g_sessBtn[0] = mk(L"BUTTON", L"Play alone", BS_PUSHBUTTON, 16, 84, 150, 30, kIdAlone);
-    g_sessBtn[1] = mk(L"BUTTON", L"Host a game", BS_DEFPUSHBUTTON, 180, 84, 150, 30, kIdHost);
+    g_sessBtn[1] = mk(L"BUTTON", L"Host a game", BS_PUSHBUTTON, 180, 84, 150, 30, kIdHost);
     g_sessEdit = mk(L"EDIT", L"", ES_AUTOHSCROLL | ES_UPPERCASE | WS_TABSTOP, 16, 130, 150, 26, kIdEdit);
     g_sessBtn[2] = mk(L"BUTTON", L"Join with room code", BS_PUSHBUTTON, 180, 128, 150, 30, kIdJoin);
     g_sessBtn[3] = mk(L"BUTTON", L"Copy code", BS_PUSHBUTTON, 16, 128, 150, 30, kIdCopy);
-    g_sessBtn[4] = mk(L"BUTTON", L"Continue", BS_DEFPUSHBUTTON, 180, 128, 150, 30, kIdContinue);
-    g_sessBtn[5] = mk(L"BUTTON", L"OK", BS_DEFPUSHBUTTON, 180, 128, 150, 30, kIdOk);
+    g_sessBtn[4] = mk(L"BUTTON", L"Continue", BS_PUSHBUTTON, 180, 128, 150, 30, kIdContinue);
+    g_sessBtn[5] = mk(L"BUTTON", L"OK", BS_PUSHBUTTON, 180, 128, 150, 30, kIdOk);
     g_sessStatus = mk(L"STATIC", L"", 0, 16, 170, 480, 40, 0);
     SessShow(0);
     SetForegroundWindow(w);
+    SetFocus(g_sessEdit);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (!IsDialogMessageW(w, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
