@@ -5337,7 +5337,47 @@ void HandleNpcSnap(const void* buf, int len) {
         p->dyaw = e.dyaw / 32.0f;
     }
 }
+// Orc inputs at animation time (npc_inputs_hook=1, 2026-12-07). Orcs on the friend's screen stood in idle and slid.
+// The join tick sets each puppet's RawMoveMag / DeltaYaw after the game's update; next frame the puppet's own AI
+// (it has nothing to do) presumably writes them back before the animation reads them. So the animation component
+// update 7a0940 (21-byte prologue: mov [rsp+8],rcx; push rbp/rbx/r15; lea rbp; sub rsp) is hooked: for a puppet's
+// component the host's values are set right before the update runs. It also counts how often the value found there
+// differs from what was set last time (= someone else wrote it), as evidence.
+struct PupIn { ULONG_PTR comp; float move, dyaw; };
+PupIn g_pupIn[kNpcMaxPuppets] = {};
+int g_pupInN = 0;
+SRWLOCK g_pupInLock = SRWLOCK_INIT;
+CompFn_t g_animUpdTramp = nullptr;
+bool g_npcInputsHook = false;
+volatile LONG g_pupInApplied = 0, g_pupInOverwritten = 0;
+const BYTE kAnimUpdPrologue[21] = {0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x53, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0x90,
+                                   0x48, 0x81, 0xEC, 0x70, 0x01, 0x00, 0x00};
+void PupInApply(ULONG_PTR comp) {
+    float move = 0, dyaw = 0;
+    bool hit = false;
+    AcquireSRWLockShared(&g_pupInLock);
+    for (int i = 0; i < g_pupInN; ++i) if (g_pupIn[i].comp == comp) { move = g_pupIn[i].move; dyaw = g_pupIn[i].dyaw; hit = true; break; }
+    ReleaseSRWLockShared(&g_pupInLock);
+    if (!hit) return;
+    const LocoHandles* lh = LocoFor(comp);
+    if (!lh) return;
+    float cm = 0, cd = 0;
+    if (SafeGetPair(comp, lh, &cm, &cd) && (fabsf(cm - move) > 1e-3f || fabsf(cd - dyaw) > 1e-3f)) InterlockedIncrement(&g_pupInOverwritten);
+    if (SafeSetPair(comp, lh, move, dyaw)) InterlockedIncrement(&g_pupInApplied);
+}
+void AnimUpdWrap(void* comp) {
+    if (g_npcInputsHook && g_pupInN && g_paramSet) PupInApply((ULONG_PTR)comp);
+    g_animUpdTramp(comp);
+}
 void NpcJoinTick(ULONGLONG now) {
+    if (g_npcInputsHook) {   // the values the hook applies at animation time
+        AcquireSRWLockExclusive(&g_pupInLock);
+        g_pupInN = 0;
+        for (int i = 0; i < g_puppetsN && g_pupInN < kNpcMaxPuppets; ++i)
+            if (g_puppets[i].active && g_puppets[i].comp && !g_puppets[i].dead && !g_puppets[i].killedHere)
+                g_pupIn[g_pupInN++] = {g_puppets[i].comp, g_puppets[i].move, g_puppets[i].dyaw};
+        ReleaseSRWLockExclusive(&g_pupInLock);
+    }
     g_npcSpawnsThisTick = 0;
     if (g_npcSyncStopped || !g_puppetsN) return;
     ULONG_PTR api = 0, apiVt = 0, fn = 0;
@@ -5381,7 +5421,7 @@ void NpcJoinTick(ULONGLONG now) {
         g_npcNextStat = now + 10000;
         int active = 0;
         for (int i = 0; i < g_puppetsN; ++i) active += g_puppets[i].active;
-        Log(L"NPCSYNC join: %ld snapshots ok, %ld rejected, %d puppets, %ld spawned, %ld removed, %ld deaths, %ld NPC animations replayed, %ld orc clips played (%ld not in the graph)", g_npcSnapsGood, g_npcSnapsBad, g_puppetsN, g_npcPuppetSpawns, g_npcRemoved, g_npcDeaths, g_npcAnimReplays, g_npcClipsPlayed, g_npcClipsNoNode);
+        Log(L"NPCSYNC join: %ld snapshots ok, %ld rejected, %d puppets, %ld spawned, %ld removed, %ld deaths, %ld NPC animations replayed, %ld orc clips played (%ld not in the graph); orc inputs at animation time: %ld set, %ld found changed by someone else", g_npcSnapsGood, g_npcSnapsBad, g_puppetsN, g_npcPuppetSpawns, g_npcRemoved, g_npcDeaths, g_npcAnimReplays, g_npcClipsPlayed, g_npcClipsNoNode, g_pupInApplied, g_pupInOverwritten);
         (void)active;
         HitStatLine();
     }
@@ -6904,6 +6944,11 @@ void Startup(HMODULE self) {
                 }
                 if (g_tagSkipN) Log(L"TAG switches not set on the second Talion: %s", sk.c_str());
                 if (Ini(ini, L"second_enter") == L"1") { g_secondEnter = true; g_findNodeFn = (FindNode_t)(g_exeBase + kRvaFindNode); Log(L"SECONDENTER on (lab experiment): the second Talion is teleported in place / given the Teleport node"); }
+                if (Ini(ini, L"npc_inputs_hook") == L"1") {   // any role: a room join becomes the joiner only after the window
+                    g_paramFind = (ParamFind_t)(g_exeBase + kRvaParamFind); g_paramGet = (ParamGet_t)(g_exeBase + kRvaParamGet); g_paramSet = (ParamSet_t)(g_exeBase + kRvaParamSet);
+                    g_npcInputsHook = InstallEntryHook(g_exeBase + kRvaAnimUpdate, kAnimUpdPrologue, 21, (void*)&AnimUpdWrap, (void**)&g_animUpdTramp);
+                    Log(L"NPCSYNC orc inputs at animation time: %s", g_npcInputsHook ? L"hook on 7a0940 installed" : L"NOT enabled (hook not installed)");
+                }
                 if (Ini(ini, L"npc_clips") == L"0") { g_npcClips = false; Log(L"NPCSYNC orc clips off (npc_clips=0)"); }
             }
             if (Ini(ini, L"inputnet") == L"1") {
