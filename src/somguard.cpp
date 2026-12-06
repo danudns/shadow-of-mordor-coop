@@ -5850,11 +5850,13 @@ void HandleInputMsg(const void* buf, int len) {
     }
 }
 void ModeTick(ULONGLONG now);
+void SecondEnterTick(ULONGLONG now);
 void InputNetTick() {
     if (!g_inputNet || g_inputNetStopped || !g_paramGet || !g_paramSet || !g_exeBase || !g_netEnabled || g_netDone) return;
     ULONG_PTR real = AnimCompOf(RealPlayer()), second = AnimCompOf((ULONG_PTR)g_puppetObj);
     ULONGLONG now = GetTickCount64();
     ModeTick(now);
+    SecondEnterTick(now);
     ULONG_PTR arr = 0;
     int count = 0;
     // send: our Talion's inputs that changed (all non-zero ones every 3 s)
@@ -5950,6 +5952,51 @@ void ModeTick(ULONGLONG now) {
         Log(L"MODECHECK %s: partner's Talion:%s | shown here:%s", diff ? L"DIFFERENT" : L"same again", a.c_str(), b.c_str());
     }
     g_modeDiff = diff;
+}
+// second_enter=1 (lab experiment, 2026-12-07). MODECHECK: the second Talion's graph never leaves its start node
+// (D1AE0651, sometimes 63BBC67A) while a real player goes D1AE0651 -> E095675B ("Teleport", hash of the name) ->
+// C600ECE7 when the world loads (launch 53). Activating C600ECE7 directly crashed (launch 53). Try the game's path:
+// step 1, 2 s after the second Talion's animation runs: teleport him where he is with the Teleport command's native
+// 3f1050; step 2, if his node is still a start one 2 s later: activate the "Teleport" node (7864a0 + 7933c0), as the
+// player-event handler does for event 0x17. Every step logs his nodes 2 s later. SEH-guarded, once per session.
+bool g_secondEnter = false;
+int g_secondEnterStep = 0;
+ULONGLONG g_secondEnterAt = 0;
+bool SafeActivateByName(ULONG_PTR comp, const char* name, int* r) {
+    __try {
+        void* e = g_findNodeFn ? g_findNodeFn((void*)comp, name) : nullptr;
+        if (!e) { *r = 0; return true; }
+        ((NodeActivate_t)(g_exeBase + kRvaNodeActivate))((void*)comp, e, 0);
+        *r = 1;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void SecondEnterTick(ULONGLONG now) {
+    if (!g_secondEnter || g_secondEnterStep >= 5) return;
+    ULONG_PTR second = (ULONG_PTR)g_puppetObj, comp = AnimCompOf(second), eng = 0;
+    if (!second || !comp || g_puppetVtRva != kRvaPlayerVtbl) return;
+    if (!g_secondEnterAt) { g_secondEnterAt = now + 2000; return; }
+    if (now < g_secondEnterAt) return;
+    DWORD h[kActiveSlots] = {};
+    ActiveHashes(comp, h, nullptr);
+    bool start = h[0] == 0xD1AE0651 || h[0] == 0x63BBC67A || h[0] == 0;
+    Log(L"SECONDENTER step %d: second Talion's node %08X (%s)", g_secondEnterStep, h[0], start ? L"start node" : L"NOT a start node");
+    float xf[7];
+    if (g_secondEnterStep == 0) {
+        if (!Rd(second + 8, &eng) || !ReadXf(eng, xf)) return;
+        bool ok = SafeTeleport(second, xf);
+        Log(L"SECONDENTER teleported the second Talion where he stands (3f1050) %s", ok ? L"ok" : L"RAISED AN EXCEPTION");
+        g_secondEnterStep = ok ? 1 : 5;
+    } else if (g_secondEnterStep == 1) {
+        if (!start) { Log(L"SECONDENTER done: the teleport moved his graph out of the start node"); g_secondEnterStep = 5; return; }
+        int r = 0;
+        bool ok = SafeActivateByName(comp, "Teleport", &r);
+        Log(L"SECONDENTER activating node \"Teleport\" on the second Talion: %s", !ok ? L"RAISED AN EXCEPTION" : r ? L"ok" : L"no such node");
+        g_secondEnterStep = ok && r ? 2 : 5;
+    } else {
+        ++g_secondEnterStep;   // log two more checks, then stop
+    }
+    g_secondEnterAt = now + 2000;
 }
 void HandleModeMsg(const void* buf, int len) {
     if (len != (int)sizeof(ModeMsg)) return;
@@ -6856,6 +6903,7 @@ void Startup(HMODULE self) {
                     pos = e + 1;
                 }
                 if (g_tagSkipN) Log(L"TAG switches not set on the second Talion: %s", sk.c_str());
+                if (Ini(ini, L"second_enter") == L"1") { g_secondEnter = true; g_findNodeFn = (FindNode_t)(g_exeBase + kRvaFindNode); Log(L"SECONDENTER on (lab experiment): the second Talion is teleported in place / given the Teleport node"); }
                 if (Ini(ini, L"npc_clips") == L"0") { g_npcClips = false; Log(L"NPCSYNC orc clips off (npc_clips=0)"); }
             }
             if (Ini(ini, L"inputnet") == L"1") {
