@@ -3809,6 +3809,9 @@ void TagTick() {
 }
 
 void HandleAssetMsg(const void* buf, int len);   // asset mirror section, below
+void NpcHostNoteClip(ULONG_PTR comp);              // enemy sync section, below
+void HandleNpcClip(const void* buf, int len);
+void HandleModeMsg(const void* buf, int len);
 void HandleNpcSnap(const void* buf, int len);    // enemy sync section, below
 void HandleNpcType(const void* buf, int len);
 void HandleNpcAnim(const void* buf, int len);
@@ -3861,7 +3864,9 @@ void NetTick() {
         if (n == 12 && memcmp(buf, "SKIL", 4) == 0) { HandleNpcKill(buf, n); continue; }                       // the friend killed a puppet (UDP)
         if (n >= 40 && memcmp(buf, "SCHK", 4) == 0) { HandleSessCheck(buf, n); continue; }                     // session check (UDP)
         if (n == 80 && memcmp(buf, "SDMG", 4) == 0) { HandleHitMsg(buf, n); continue; }
-        if (n >= 12 && memcmp(buf, "SINP", 4) == 0) { HandleInputMsg(buf, n); continue; }   // the partner's graph inputs (UDP)                        // the partner's hit (UDP)
+        if (n >= 12 && memcmp(buf, "SINP", 4) == 0) { HandleInputMsg(buf, n); continue; }   // the partner's graph inputs (UDP)
+        if (n == 64 && memcmp(buf, "SNAS", 4) == 0) { HandleNpcClip(buf, n); continue; }    // the host's orc clips (UDP)
+        if (n == 36 && memcmp(buf, "SMOD", 4) == 0) { HandleModeMsg(buf, n); continue; }    // mode check (UDP)                        // the partner's hit (UDP)
         if (n == (int)sizeof(AnimMsg) && memcmp(buf, "SANM", 4) == 0) { HandleAnimMsg(buf, n); continue; }   // loopback attack message
         if (n == (int)sizeof(SwordMsg) && memcmp(buf, "SSWD", 4) == 0) { HandleSwordMsg(buf, n); continue; }   // loopback sword message
         if (n == (int)sizeof(TagMsg) && memcmp(buf, "STAG", 4) == 0) { HandleTagMsg(buf, n); continue; }       // loopback graph switch
@@ -3882,6 +3887,8 @@ void NetTick() {
             if (n >= 40 && memcmp(ab, "SCHK", 4) == 0) { HandleSessCheck(ab, n); continue; }
             if (n == 80 && memcmp(ab, "SDMG", 4) == 0) { HandleHitMsg(ab, n); continue; }
             if (n >= 12 && memcmp(ab, "SINP", 4) == 0) { HandleInputMsg(ab, n); continue; }
+            if (n == 64 && memcmp(ab, "SNAS", 4) == 0) { HandleNpcClip(ab, n); continue; }
+            if (n == 36 && memcmp(ab, "SMOD", 4) == 0) { HandleModeMsg(ab, n); continue; }
             if (n == (int)sizeof(SwordMsg)) HandleSwordMsg(ab, n); else if (n == (int)sizeof(TagMsg)) HandleTagMsg(ab, n);
             else if (n == 72) HandleAssetMsg(ab, n); else HandleAnimMsg(ab, n);
         }
@@ -4285,6 +4292,7 @@ ULONG_PTR AssetWrap(void* comp, void* action, char flag, void* out) {
     ULONG_PTR r = g_assetTramp(comp, action, flag, out);
     if (r && comp && action && (ULONG_PTR)comp == g_playRealComp && g_assetBusy == 0) SafeAssetObserve(comp, action, flag);
     else if (r && comp && g_npcAnim) NpcAnimNoteAsset((ULONG_PTR)comp);
+    else if (r && comp && g_npcRole == 1) NpcHostNoteClip((ULONG_PTR)comp);   // kNpcRoleHost: the host's orcs' clips
     return r;
 }
 // Clip by name (2026-12-07 session: the partner's climbs, jumps and landings came "not seen on this side yet" and
@@ -4919,6 +4927,45 @@ void NpcHostNoteAnim(ULONG_PTR comp, ULONG_PTR req) {
     else NetSendRaw(&m, (int)sizeof(m));
     ++g_npcAnimSent;
 }
+// Orc clips (2026-12-07 session: on the friend's screen orcs stood in idle and slid). An orc's locomotion is played as
+// clips its graph picks (Idle, WalkForward, Run, IdleToWalk, TurnInPlace...: 79f9b0 from exe+79FE63, launch 75); a
+// puppet with the host's movement inputs does not pick them. Host: every clip a synced NPC's component plays (the
+// 79f9b0 hook; name at component+0x448) -> reliable "SNAS" {magic, u32 seq, u32 id, char name[52]} (64 bytes), at
+// most once per 250 ms per NPC and name; housekeeping clips (0_, Null_, Prompt_, Hand_) are not sent. Joiner: plays it
+// on that NPC's puppet by name (791d90 + 79f9b0, as for the partner's Talion).
+#pragma pack(push, 1)
+struct NpcClipMsg { char magic[4]; unsigned seq, id; char name[52]; };
+#pragma pack(pop)
+static_assert(sizeof(NpcClipMsg) == 64, "orc clip message layout");
+struct NpcClipSeen { unsigned id; char name[52]; ULONGLONG at; };
+NpcClipSeen g_npcClipSeen[64] = {};
+int g_npcClipSeenNext = 0;
+unsigned g_npcClipSendSeq = 0, g_npcClipRecvSeq = 0;
+ULONGLONG g_npcClipRecvAt = 0;
+LONG g_npcClipsSent = 0, g_npcClipsPlayed = 0, g_npcClipsNoNode = 0;
+bool g_npcClipStopped = false;
+void NpcHostNoteClip(ULONG_PTR comp) {
+    if (g_npcRole != kNpcRoleHost || !g_netEnabled || g_netDone || !g_clipByNameFn) return;
+    if (g_netSteam ? (!g_steamNet || !g_steamPeer) : g_netSock == INVALID_SOCKET) return;
+    unsigned id = 0;
+    bool found = false;
+    for (int i = 0; i < g_hostCompsN && !found; ++i) if (g_hostComps[i].comp == comp) { id = g_hostComps[i].id; found = true; }
+    if (!found) return;
+    NpcClipMsg m{};
+    ReadCString(comp + 0x448, m.name, sizeof(m.name));
+    if (!m.name[0] || !TagNameOk(m.name, sizeof(m.name))) return;
+    if (!strncmp(m.name, "0_", 2) || !strncmp(m.name, "Null_", 5) || !strncmp(m.name, "Prompt_", 7) || !strncmp(m.name, "Hand_", 5)) return;
+    ULONGLONG now = GetTickCount64();
+    for (auto& e : g_npcClipSeen) if (e.id == id && strcmp(e.name, m.name) == 0 && now - e.at < 250) return;
+    NpcClipSeen& e = g_npcClipSeen[g_npcClipSeenNext++ & 63];
+    e.id = id; strcpy_s(e.name, m.name); e.at = now;
+    memcpy(m.magic, "SNAS", 4);
+    m.seq = ++g_npcClipSendSeq;
+    m.id = id;
+    if (g_netSteam) SafeSteamSendOn(&m, sizeof(m), 2, kAnimChannel);
+    else NetSendRaw(&m, (int)sizeof(m));
+    ++g_npcClipsSent;
+}
 // Kills (2026-11-22, the friend's kills on puppets did not reach the host). The joiner reports "SKIL" {magic, u32 seq,
 // u32 id} (12 bytes, reliable) when a puppet dies on its side; the host kills the real NPC with the damage message of
 // the console command Player.FragSelf (3fb690 "Kills active player"): a 0xA0 record {+0 vt exe+13BB4E8, +8 embedded
@@ -5032,7 +5079,7 @@ void NpcHostTick(ULONGLONG now) {
         g_npcNextStat = now + 10000;
         unsigned short cnt = 0;
         if (len >= (int)sizeof(NpcSnapHdr)) memcpy(&cnt, buf + 8, 2);
-        Log(L"NPCSYNC host: %ld snapshots sent, last with %u NPCs, %d types known, %ld NPC animations sent, %ld kills from the friend applied", g_npcSnapsSent, cnt, g_hostTypesN, g_npcAnimSent, g_npcKillsApplied);
+        Log(L"NPCSYNC host: %ld snapshots sent, last with %u NPCs, %d types known, %ld NPC animations sent, %ld orc clips sent, %ld kills from the friend applied", g_npcSnapsSent, cnt, g_hostTypesN, g_npcAnimSent, g_npcClipsSent, g_npcKillsApplied);
         HitStatLine();
     }
 }
@@ -5218,6 +5265,27 @@ void HandleNpcAnim(const void* buf, int len) {
     LONG n = ++g_npcAnimReplays;
     if (n <= 60 || n % 100 == 0) Log(L"NPCSYNC join: puppet of host NPC %08X plays \"%S\" (#%ld)", m.id, m.name, n);
 }
+void HandleNpcClip(const void* buf, int len) {
+    if (g_npcRole != kNpcRoleJoin || g_npcSyncStopped || g_npcClipStopped || len != (int)sizeof(NpcClipMsg)) return;
+    NpcClipMsg m;
+    memcpy(&m, buf, sizeof(m));
+    if (memcmp(m.magic, "SNAS", 4) != 0 || m.seq == 0 || !TagNameOk(m.name, sizeof(m.name))) { ++g_npcSnapsBad; return; }
+    ULONGLONG now = GetTickCount64();
+    if (g_npcClipRecvAt && now - g_npcClipRecvAt < kNetRestartGapMs && m.seq <= g_npcClipRecvSeq) return;
+    g_npcClipRecvSeq = m.seq; g_npcClipRecvAt = now;
+    NpcPuppet* p = nullptr;
+    for (int i = 0; i < g_puppetsN && !p; ++i) if (g_puppets[i].active && g_puppets[i].id == m.id) p = &g_puppets[i];
+    if (!p || !p->comp || p->dead || p->killedHere) return;
+    BYTE st = 0;
+    if (Rd((ULONG_PTR)p->obj + 0x178, &st) && (st & 1)) return;
+    if (p->hitAt && now - p->hitAt < g_hitQuietMs) return;   // its own hit reaction plays here
+    ULONG_PTR res = 0;
+    int r = SafeClipByName(p->comp, m.name, &res);
+    if (r < 0) { g_npcClipStopped = true; Log(L"NPCSYNC playing clip \"%S\" on a puppet RAISED AN EXCEPTION; orc clips off", m.name); return; }
+    if (r == 0) { LONG k = ++g_npcClipsNoNode; if (k <= 20) Log(L"NPCSYNC join: no clip \"%S\" in the puppet's graph", m.name); return; }
+    LONG n = ++g_npcClipsPlayed;
+    if (n <= 40 || n % 500 == 0) Log(L"NPCSYNC join: puppet of host NPC %08X plays clip \"%S\" (#%ld)", m.id, m.name, n);
+}
 void HandleNpcSnap(const void* buf, int len) {
     if (g_npcRole != kNpcRoleJoin || g_npcSyncStopped) return;
     NpcSnapHdr h;
@@ -5305,7 +5373,7 @@ void NpcJoinTick(ULONGLONG now) {
         g_npcNextStat = now + 10000;
         int active = 0;
         for (int i = 0; i < g_puppetsN; ++i) active += g_puppets[i].active;
-        Log(L"NPCSYNC join: %ld snapshots ok, %ld rejected, %d puppets, %ld spawned, %ld removed, %ld deaths, %ld NPC animations replayed", g_npcSnapsGood, g_npcSnapsBad, g_puppetsN, g_npcPuppetSpawns, g_npcRemoved, g_npcDeaths, g_npcAnimReplays);
+        Log(L"NPCSYNC join: %ld snapshots ok, %ld rejected, %d puppets, %ld spawned, %ld removed, %ld deaths, %ld NPC animations replayed, %ld orc clips played (%ld not in the graph)", g_npcSnapsGood, g_npcSnapsBad, g_puppetsN, g_npcPuppetSpawns, g_npcRemoved, g_npcDeaths, g_npcAnimReplays, g_npcClipsPlayed, g_npcClipsNoNode);
         (void)active;
         HitStatLine();
     }
@@ -5369,6 +5437,15 @@ bool HitNameOk(const char* n, size_t cap) {
     for (; i < cap && n[i]; ++i) if (n[i] < 0x20 || n[i] > 0x7E) return false;
     return i > 0 && i < cap;
 }
+// 2026-12-07 session: the friend's stealth kill "PC_Bip_SneakInstaKill_Silent_B", replayed through the sweep with the
+// second Talion (a player) as attacker, started the game's kill cam on the host. Paired moves and kills are not
+// relayed as hits: the death itself still reaches the other game (dead flag / SKIL), without a camera.
+bool HitSpecial(const char* n) {
+    static const char* const k[] = {"Sync", "Insta", "Stealth", "Grab", "Drain", "Brand", "Execut", "Finish", "GTD", "Kill", "Takedown"};
+    for (auto w : k) if (strstr(n, w)) return true;
+    return false;
+}
+LONG g_hitsSpecialSkipped = 0;
 bool HitCatOk(unsigned cat) { return cat == 0 || (cat >= kRvaCatBegin && cat < kRvaCatEnd && (cat & 7) == 0); }
 bool ParseHitMsg(const void* buf, int len, HitMsg* m) {
     if (len != (int)sizeof(HitMsg)) return false;
@@ -5523,6 +5600,7 @@ bool HitObserve(ULONG_PTR atkEng, ULONG_PTR tgt, const float* pos, ULONG_PTR rec
     }
     if (!g_hitNet || g_hitStopped || !atk || !a) return true;
     if (atk == me && id) {   // kind 0: our Talion hit a shared enemy
+        if (HitSpecial(name)) { LONG q = ++g_hitsSpecialSkipped; if (q <= 30) Log(L"HITNET \"%S\" on %08X is an execution / grab / stealth kill: not relayed (the death is)", name, id); return true; }
         if (pup) pup->hitAt = GetTickCount64();
         SendHit(kHitKindPlayer, id, a, b6, b7, b8);
         return true;
@@ -5559,6 +5637,7 @@ void HandleHitMsg(const void* buf, int len) {
     bool fresh = g_hitRecvAt && now - g_hitRecvAt < kNetRestartGapMs;
     if (fresh && m.seq <= g_hitRecvSeq) return;   // reliable channel: only a restarted partner counts from 1 again
     g_hitRecvSeq = m.seq; g_hitRecvAt = now;
+    if (m.kind == kHitKindPlayer && HitSpecial(m.attack)) { ++g_hitsSpecialSkipped; return; }   // from an older build
     ULONG_PTR tgtChar = 0, atk = 0;
     NpcPuppet* pup = nullptr;
     bool fallbackAtk = false;
@@ -5762,10 +5841,12 @@ void HandleInputMsg(const void* buf, int len) {
         g_inWant[k].hash = e.hash; g_inWant[k].value = e.value;
     }
 }
+void ModeTick(ULONGLONG now);
 void InputNetTick() {
     if (!g_inputNet || g_inputNetStopped || !g_paramGet || !g_paramSet || !g_exeBase || !g_netEnabled || g_netDone) return;
     ULONG_PTR real = AnimCompOf(RealPlayer()), second = AnimCompOf((ULONG_PTR)g_puppetObj);
     ULONGLONG now = GetTickCount64();
+    ModeTick(now);
     ULONG_PTR arr = 0;
     int count = 0;
     // send: our Talion's inputs that changed (all non-zero ones every 3 s)
@@ -5815,6 +5896,60 @@ void InputNetTick() {
         g_inNextStat = now + 20000;
         Log(L"INPUTNET %ld messages sent, %ld received (%ld rejected), %d partner inputs known, %ld values set on the second Talion", g_inMsgsSent, g_inMsgsGood, g_inMsgsBad, g_inWantN, g_inSets);
     }
+}
+
+// ---------------------------------------------------------------- mode check (with inputnet; diagnostic, 2026-12-07)
+// Sessions: after crouching or a stealth kill the partner's Talion stayed in idle. Every second each side sends the 7
+// active graph-node hashes of its own Talion (component+0x34A0, "SMOD" {magic, u32 seq, u32 hash[7]}, 36 bytes); the
+// receiver compares them with the second Talion's and logs a MODECHECK line when they differ (and when they match
+// again), with the switches that differ. Logging only.
+#pragma pack(push, 1)
+struct ModeMsg { char magic[4]; unsigned seq; DWORD h[kActiveSlots]; };
+#pragma pack(pop)
+static_assert(sizeof(ModeMsg) == 36, "mode message layout");
+unsigned g_modeSendSeq = 0;
+ULONGLONG g_modeNextSend = 0, g_modeDiffSince = 0;
+DWORD g_modePartner[kActiveSlots] = {};
+bool g_modeHave = false, g_modeDiff = false;
+LONG g_modeLines = 0;
+void ModeTick(ULONGLONG now) {
+    if (!g_inputNet || now < g_modeNextSend || !g_netEnabled || g_netDone) return;
+    g_modeNextSend = now + 1000;
+    if (g_netSteam ? (!g_steamNet || !g_steamPeer) : g_netSock == INVALID_SOCKET) return;
+    ULONG_PTR real = AnimCompOf(RealPlayer());
+    ModeMsg m{};
+    if (!real || ActiveHashes(real, m.h, nullptr) <= 0) return;
+    memcpy(m.magic, "SMOD", 4);
+    m.seq = ++g_modeSendSeq;
+    if (g_netSteam) SafeSteamSendOn(&m, sizeof(m), 2, kAnimChannel);
+    else NetSendRaw(&m, (int)sizeof(m));
+    // compare the partner's with what the second Talion shows
+    ULONG_PTR second = AnimCompOf((ULONG_PTR)g_puppetObj);
+    DWORD mine[kActiveSlots] = {};
+    if (!g_modeHave || !second || ActiveHashes(second, mine, nullptr) <= 0) return;
+    int missing = 0;
+    std::wstring a, b;
+    for (int i = 0; i < kActiveSlots; ++i) {
+        bool there = false;
+        for (int k = 0; k < kActiveSlots; ++k) there |= mine[k] == g_modePartner[i];
+        if (g_modePartner[i] && !there) ++missing;
+        wchar_t w[16]; swprintf_s(w, L" %08X", g_modePartner[i]); a += w; swprintf_s(w, L" %08X", mine[i]); b += w;
+    }
+    bool diff = missing > 0;
+    if (diff && !g_modeDiff) g_modeDiffSince = now;
+    if ((diff != g_modeDiff || (diff && now - g_modeDiffSince >= 5000 && (now - g_modeDiffSince) % 10000 < 1000)) && g_modeLines < 300) {
+        ++g_modeLines;
+        Log(L"MODECHECK %s: partner's Talion:%s | shown here:%s", diff ? L"DIFFERENT" : L"same again", a.c_str(), b.c_str());
+    }
+    g_modeDiff = diff;
+}
+void HandleModeMsg(const void* buf, int len) {
+    if (len != (int)sizeof(ModeMsg)) return;
+    ModeMsg m;
+    memcpy(&m, buf, sizeof(m));
+    if (memcmp(m.magic, "SMOD", 4) != 0) return;
+    memcpy(g_modePartner, m.h, sizeof(g_modePartner));
+    g_modeHave = true;
 }
 
 // ---------------------------------------------------------------- clean quit (quitclean=1, 2026-11-23)
@@ -7030,6 +7165,7 @@ EXPORT_C LONG_PTR SomGuardTest_Hit(int op, void* a, void* b, void* c, int n) {
     if (!g_testMode) return -1;
     switch (op) {
     case 0: { HitMsg m; return ParseHitMsg(a, n, &m) ? 1 : 0; }
+    case 20: return HitSpecial((const char*)a) ? 1 : 0;
     case 1: g_assetNameFn = (AssetName_t)a; g_sweepTramp = (Sweep_t)b; g_weaponValFn = (WeaponVal_t)c; g_npcRole = n;
             g_hitNet = g_hitLog = true; g_hitStopped = false; return 0;
     case 2: memset(&g_puppets[0], 0, sizeof(NpcPuppet)); g_puppets[0].obj = a; g_puppets[0].eng = (ULONG_PTR)b; g_puppets[0].id = (unsigned)n;

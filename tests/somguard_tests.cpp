@@ -583,6 +583,11 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         static_assert(sizeof(M) == 80, "size");
         M m{}; memcpy(m.m, "SDMG", 4); m.seq = 1; m.id = 0x1405; m.b6 = 1; strcpy_s(m.attack, "Elf_Lt_L1_D1_F_LL_RR_4");
         if (hit(0, &m, nullptr, nullptr, sizeof(m)) != 1) return 601;
+        // executions, grabs and stealth kills are not relayed as hits (kill cam on the other screen); normal hits are
+        const char* special[] = {"PC_Bip_SneakInstaKill_Silent_B", "Elf_Sync_StealthKill_B_OrcInf", "PC_GrabFlurry_StartKill", "PC_Grab_Into_B", "PL_Bip_Sync_GTD_Gr_F_NeckTwistBellyStab"};
+        for (auto n : special) if (hit(20, (void*)n, nullptr, nullptr, 0) != 1) return 690;
+        const char* normal[] = {"PC_HC_Lowest_L1_D1_F_LL_RR_3", "Elf_Lt_L1_D1_F_LL_RR_4", "PC_HC_Low_L2_D1_F_RR_LL_Str_SpinBackKick"};
+        for (auto n : normal) if (hit(20, (void*)n, nullptr, nullptr, 0) != 0) return 691;
         if (hit(0, &m, nullptr, nullptr, sizeof(m) - 1) != 0) return 602;                      // wrong size
         M bad = m; bad.seq = 0; if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 603;
         bad = m; bad.attack[0] = 0; if (hit(0, &bad, nullptr, nullptr, sizeof(bad)) != 0) return 604;   // empty name
