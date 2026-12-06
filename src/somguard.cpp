@@ -3742,7 +3742,14 @@ bool SafeSetPred(ULONG_PTR comp, const char* name, BYTE on) {
     __try { g_setPred(comp, name, g_predTrue, on); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 // Set name = on on the second Talion's graph.
+// tag_skip=a,b (2026-12-07): switches that are not set on the second Talion. MODECHECK showed the second Talion's
+// graph stays in its pre-world node (D1AE0651) while the partner's is in the in-world one (C600ECE7); setting
+// Stealth / Daggers there froze his locomotion until the session ended.
+char g_tagSkip[8][32] = {};
+int g_tagSkipN = 0;
+bool TagSkipped(const char* name) { for (int i = 0; i < g_tagSkipN; ++i) if (strcmp(g_tagSkip[i], name) == 0) return true; return false; }
 void TagApply(const char* name, BYTE on, bool quiet) {
+    if (TagSkipped(name)) return;
     ULONG_PTR second = AnimCompOf((ULONG_PTR)g_puppetObj);
     if (g_tagStopped || !g_setPred || !second) return;
     if (!SafeSetPred(second, name, on)) { g_tagStopped = true; Log(L"TAG setting \"%S\" on the second Talion RAISED AN EXCEPTION; stopped", name); return; }
@@ -4944,8 +4951,9 @@ unsigned g_npcClipSendSeq = 0, g_npcClipRecvSeq = 0;
 ULONGLONG g_npcClipRecvAt = 0;
 LONG g_npcClipsSent = 0, g_npcClipsPlayed = 0, g_npcClipsNoNode = 0;
 bool g_npcClipStopped = false;
+bool g_npcClips = true;   // npc_clips=0 turns the orc clips off
 void NpcHostNoteClip(ULONG_PTR comp) {
-    if (g_npcRole != kNpcRoleHost || !g_netEnabled || g_netDone || !g_clipByNameFn) return;
+    if (!g_npcClips || g_npcRole != kNpcRoleHost || !g_netEnabled || g_netDone || !g_clipByNameFn) return;
     if (g_netSteam ? (!g_steamNet || !g_steamPeer) : g_netSock == INVALID_SOCKET) return;
     unsigned id = 0;
     bool found = false;
@@ -6837,6 +6845,19 @@ void Startup(HMODULE self) {
             }
             if (Ini(ini, L"aiseen") == L"1" && g_npcRole == kNpcRoleHost) { g_aiSeen = true; Log(L"AISEEN on (CHANGES the game): the friend's Talion is entered into the world for the AI (state 2, stimuli)"); }
             if (Ini(ini, L"npc_nospawn") == L"1") { g_npcNoSpawn = true; Log(L"NPCPROBE no-spawn on (CHANGES the game): population NPC spawns are skipped, their arguments recorded"); }
+            {
+                std::wstring sk = Ini(ini, L"tag_skip");
+                size_t pos = 0;
+                while (!sk.empty() && pos <= sk.size() && g_tagSkipN < 8) {
+                    size_t e = sk.find(L',', pos);
+                    std::wstring one = sk.substr(pos, e == std::wstring::npos ? std::wstring::npos : e - pos);
+                    if (!one.empty() && one.size() < 32) { for (size_t k = 0; k <= one.size(); ++k) g_tagSkip[g_tagSkipN][k] = (char)one.c_str()[k]; ++g_tagSkipN; }
+                    if (e == std::wstring::npos) break;
+                    pos = e + 1;
+                }
+                if (g_tagSkipN) Log(L"TAG switches not set on the second Talion: %s", sk.c_str());
+                if (Ini(ini, L"npc_clips") == L"0") { g_npcClips = false; Log(L"NPCSYNC orc clips off (npc_clips=0)"); }
+            }
             if (Ini(ini, L"inputnet") == L"1") {
                 g_inputNet = true;
                 g_paramGet = (ParamGet_t)(g_exeBase + kRvaParamGet);
