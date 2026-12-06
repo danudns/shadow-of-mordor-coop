@@ -47,6 +47,8 @@
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 
 #define EXPORT_C extern "C" __declspec(dllexport)
@@ -70,6 +72,15 @@ unsigned long long g_joinLobby = 0;      // from Steam's "+connect_lobby <id>" (
 // plays their real save exactly as without the mod (with a dated backup per start), and Documents is never
 // redirected.
 bool g_modRedirect = false;
+// Session window (session_ui=1, 2026-12-06; owner: "host game / join game with a room id"). Steam invites did not
+// reach a friend's new account (its game never got an answer from Steam's lobby service), so a game started
+// without an invite shows a small window first: Play alone / Host (shows a room code = the host's Steam account id
+// with a check digit) / Join (type the code). Joining connects straight to the host over Steam P2P, no lobby.
+unsigned long long g_joinRoom = 0;     // the host's SteamID64 from a room code
+bool g_sessionUi = false, g_soloOnly = false, g_hostRoom = false, g_npcAuto = false;
+HANDLE g_sessionEvt = nullptr;         // set once the player chose (manual reset)
+std::wstring g_userdataLate;           // Steam userdata: protected only once this game joins someone
+bool IsJoiner() { return g_joinLobby != 0 || g_joinRoom != 0; }
 HANDLE g_log = INVALID_HANDLE_VALUE;
 SRWLOCK g_logLock = SRWLOCK_INIT;
 ULONGLONG g_t0 = 0;
@@ -168,6 +179,7 @@ bool Under(const std::wstring& path, const std::wstring& root) {
 
 const std::wstring* ProtectedHit(const std::wstring& norm) {
     for (auto& p : g_protected) if (Under(norm, p)) return &p;
+    if (g_modRedirect && !g_userdataLate.empty() && Under(norm, g_userdataLate)) return &g_userdataLate;
     return nullptr;
 }
 
@@ -369,7 +381,7 @@ void EnsureSessionSave(const char* name) {
     if (!g_modMode) return;
     std::wstring p = CloudPath(name);
     if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return;
-    if (g_joinLobby && WaitForHostSave() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+    if (IsJoiner() && WaitForHostSave() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return;
     if (!g_proxy.real) return;
     void** vt = *(void***)g_proxy.real;
     int size = ((RealSize_t)vt[12])(g_proxy.real, name);
@@ -466,9 +478,190 @@ void BackupRealSaveOnce(void* real) {
     for (size_t i = 0; i + 10 < files.size(); ++i) DeleteFileW((dir + L"\\" + files[i]).c_str());
 }
 
+// ---------------------------------------------------------------- session window (session_ui=1)
+// Room code: Steam account id (32 bits) + 3-bit check, 7 characters of Crockford base32 shown as "XXX-XXXX".
+// Typing is forgiving: case, spaces and dashes ignored, O read as 0, I and L as 1.
+const char kRoomAlpha[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+unsigned RoomChk(unsigned id) { return ((id * 2654435761u) >> 29) & 7u; }
+void RoomEncode(unsigned id, wchar_t out[9]) {
+    unsigned long long v = ((unsigned long long)id << 3) | RoomChk(id);
+    wchar_t c[7];
+    for (int i = 6; i >= 0; --i) { c[i] = (wchar_t)kRoomAlpha[v & 31]; v >>= 5; }
+    out[0] = c[0]; out[1] = c[1]; out[2] = c[2]; out[3] = L'-';
+    out[4] = c[3]; out[5] = c[4]; out[6] = c[5]; out[7] = c[6]; out[8] = 0;
+}
+bool RoomDecode(const wchar_t* s, unsigned* id) {
+    unsigned long long v = 0;
+    int n = 0;
+    for (; s && *s; ++s) {
+        wchar_t ch = *s;
+        if (ch == L'-' || ch == L' ' || ch == L'\t') continue;
+        if (ch >= L'a' && ch <= L'z') ch = (wchar_t)(ch - 32);
+        if (ch == L'O') ch = L'0';
+        if (ch == L'I' || ch == L'L') ch = L'1';
+        int k = -1;
+        for (int i = 0; i < 32; ++i) if ((wchar_t)kRoomAlpha[i] == ch) k = i;
+        if (k < 0 || ++n > 7) return false;
+        v = v * 32 + (unsigned)k;
+    }
+    if (n != 7) return false;
+    unsigned i = (unsigned)(v >> 3);
+    if (i == 0 || (unsigned)(v & 7) != RoomChk(i)) return false;
+    *id = i;
+    return true;
+}
+unsigned long long RoomSteamId(unsigned account) { return 0x0110000100000000ull | account; }
+// This PC's Steam account id (Steam writes it to the registry while it runs).
+unsigned RoomOwnAccount() {
+    DWORD v = 0, sz = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"ActiveUser", RRF_RT_REG_DWORD, nullptr, &v, &sz) == ERROR_SUCCESS) return v;
+    return 0;
+}
+extern int g_npcRole;
+extern bool g_npcNoSpawn;
+enum { kSessPending = 0, kSessAlone = 1, kSessHost = 2, kSessJoin = 3 };
+volatile LONG g_sessionChoice = kSessPending;
+HWND g_sessWnd = nullptr, g_sessText = nullptr, g_sessEdit = nullptr, g_sessStatus = nullptr;
+HWND g_sessBtn[6] = {};   // 0 alone, 1 host, 2 join, 3 copy, 4 continue, 5 ok
+wchar_t g_sessCode[9] = {};
+enum { kIdAlone = 101, kIdHost, kIdJoin, kIdCopy, kIdContinue, kIdOk, kIdEdit };
+constexpr UINT kSessMsgStatus = WM_APP + 1, kSessMsgDone = WM_APP + 2;
+// The choice; applied before the event lets the game's thread go on.
+void SessionChoose(LONG c, unsigned long long host) {
+    if (InterlockedCompareExchange(&g_sessionChoice, c, kSessPending) != kSessPending) return;
+    if (c == kSessJoin) {
+        g_joinRoom = host;
+        g_modRedirect = true;   // the host's world in the co-op slot; this player's real save is never written
+        if (g_npcAuto) { g_npcRole = 2; g_npcNoSpawn = true; }   // kNpcRoleJoin
+    } else if (c == kSessAlone) g_soloOnly = true;
+    else g_hostRoom = true;
+    Log(L"SESSION window: %s", c == kSessJoin ? L"JOIN with a room code" : c == kSessHost ? L"HOST (room code shown)" : L"PLAY ALONE (no co-op this time)");
+    if (c == kSessJoin) Log(L"ROOM host SteamID %llu", host);
+    SetEvent(g_sessionEvt);
+}
+void SessCopyCode(HWND w) {
+    if (!OpenClipboard(w)) return;
+    EmptyClipboard();
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, sizeof(g_sessCode));
+    if (h) { void* q = GlobalLock(h); memcpy(q, g_sessCode, sizeof(g_sessCode)); GlobalUnlock(h); if (!SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h); }
+    CloseClipboard();
+}
+void SessShow(int mode) {   // 0 choose, 1 host code, 2 joining, 3 finished (ok button)
+    int show[6] = {mode == 0, mode == 0, mode == 0, mode == 1, mode == 1, mode == 3};
+    for (int i = 0; i < 6; ++i) ShowWindow(g_sessBtn[i], show[i] ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_sessEdit, mode == 0 ? SW_SHOW : SW_HIDE);
+}
+LRESULT CALLBACK SessWndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case kIdAlone: SessionChoose(kSessAlone, 0); DestroyWindow(w); return 0;
+        case kIdHost: {
+            unsigned acc = RoomOwnAccount();
+            if (!acc) { SetWindowTextW(g_sessStatus, L"Steam is not running or not signed in: hosting needs Steam."); return 0; }
+            RoomEncode(acc, g_sessCode);
+            wchar_t t[256];
+            swprintf_s(t, L"Your room code:   %s\r\n\r\nLoad into the world, then send this code to your friend. They start the game, choose Join and type it.", g_sessCode);
+            SetWindowTextW(g_sessText, t);
+            SessCopyCode(w);
+            SetWindowTextW(g_sessStatus, L"The code is copied to the clipboard.");
+            SessShow(1);
+            return 0;
+        }
+        case kIdCopy: SessCopyCode(w); SetWindowTextW(g_sessStatus, L"Copied again."); return 0;
+        case kIdContinue: SessionChoose(kSessHost, 0); DestroyWindow(w); return 0;
+        case kIdJoin: {
+            wchar_t code[32] = {};
+            GetWindowTextW(g_sessEdit, code, 31);
+            unsigned acc = 0;
+            if (!RoomDecode(code, &acc)) { SetWindowTextW(g_sessStatus, L"That room code is not valid. It looks like ABC-1234 (8 characters)."); return 0; }
+            if (acc == RoomOwnAccount()) { SetWindowTextW(g_sessStatus, L"That is your own room code: your friend needs to send you theirs."); return 0; }
+            SetWindowTextW(g_sessText, L"Joining your friend's game...");
+            SetWindowTextW(g_sessStatus, L"Connecting to the host. Their game must be in the world. This can take up to 2 minutes.");
+            SessShow(2);
+            SessionChoose(kSessJoin, RoomSteamId(acc));
+            return 0;
+        }
+        case kIdOk: DestroyWindow(w); return 0;
+        }
+        break;
+    case kSessMsgStatus: {
+        wchar_t* t = (wchar_t*)lp;
+        SetWindowTextW(g_sessStatus, t);
+        free(t);
+        return 0;
+    }
+    case kSessMsgDone:
+        if (wp) { DestroyWindow(w); return 0; }
+        SetWindowTextW(g_sessText, L"Could not join.");
+        SessShow(3);
+        return 0;
+    case WM_CLOSE:
+        if (g_sessionChoice == kSessPending) SessionChoose(kSessAlone, 0);
+        DestroyWindow(w);
+        return 0;
+    case WM_DESTROY:
+        g_sessWnd = nullptr;
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(w, m, wp, lp);
+}
+DWORD WINAPI SessionThread(void* mod) {
+    HINSTANCE hi = (HINSTANCE)mod;
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = SessWndProc; wc.hInstance = hi; wc.lpszClassName = L"SomCoopSession";
+    wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW); wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    RegisterClassW(&wc);
+    int W = 520, H = 250;
+    HWND w = CreateWindowExW(WS_EX_TOPMOST | WS_EX_DLGMODALFRAME, wc.lpszClassName, L"Shadow of Mordor co-op",
+                             WS_CAPTION | WS_SYSMENU | WS_VISIBLE, (GetSystemMetrics(SM_CXSCREEN) - W) / 2, (GetSystemMetrics(SM_CYSCREEN) - H) / 2, W, H, nullptr, nullptr, hi, nullptr);
+    if (!w) { SessionChoose(kSessAlone, 0); return 0; }
+    g_sessWnd = w;
+    HFONT f = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    auto mk = [&](const wchar_t* cls, const wchar_t* t, DWORD st, int x, int y, int cx, int cy, int id) {
+        HWND c = CreateWindowExW(cls[0] == L'E' ? WS_EX_CLIENTEDGE : 0, cls, t, WS_CHILD | WS_VISIBLE | st, x, y, cx, cy, w, (HMENU)(INT_PTR)id, hi, nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE);
+        return c;
+    };
+    g_sessText = mk(L"STATIC", L"Play together? Host a game, or join a friend with their room code.", 0, 16, 14, 480, 60, 0);
+    g_sessBtn[0] = mk(L"BUTTON", L"Play alone", BS_PUSHBUTTON, 16, 84, 150, 30, kIdAlone);
+    g_sessBtn[1] = mk(L"BUTTON", L"Host a game", BS_DEFPUSHBUTTON, 180, 84, 150, 30, kIdHost);
+    g_sessEdit = mk(L"EDIT", L"", ES_AUTOHSCROLL | ES_UPPERCASE | WS_TABSTOP, 16, 130, 150, 26, kIdEdit);
+    g_sessBtn[2] = mk(L"BUTTON", L"Join with room code", BS_PUSHBUTTON, 180, 128, 150, 30, kIdJoin);
+    g_sessBtn[3] = mk(L"BUTTON", L"Copy code", BS_PUSHBUTTON, 16, 128, 150, 30, kIdCopy);
+    g_sessBtn[4] = mk(L"BUTTON", L"Continue", BS_DEFPUSHBUTTON, 180, 128, 150, 30, kIdContinue);
+    g_sessBtn[5] = mk(L"BUTTON", L"OK", BS_DEFPUSHBUTTON, 180, 128, 150, 30, kIdOk);
+    g_sessStatus = mk(L"STATIC", L"", 0, 16, 170, 480, 40, 0);
+    SessShow(0);
+    SetForegroundWindow(w);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(w, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    if (g_sessionChoice == kSessPending) SessionChoose(kSessAlone, 0);
+    return 0;
+}
+void SessionStatus(const wchar_t* t) {
+    if (!g_sessWnd) return;
+    wchar_t* c = _wcsdup(t);
+    if (c && !PostMessageW(g_sessWnd, kSessMsgStatus, 0, (LPARAM)c)) free(c);
+}
+void SessionDone(bool ok, const wchar_t* t) {
+    if (!g_sessWnd) return;
+    if (t) SessionStatus(t);
+    PostMessageW(g_sessWnd, kSessMsgDone, ok ? 1 : 0, 0);
+}
+// The game's thread waits here (first SteamRemoteStorage call) until the player chose.
+void SessionWait() {
+    if (!g_sessionUi || !g_sessionEvt) return;
+    WaitForSingleObject(g_sessionEvt, INFINITE);
+}
+
 void* Hk_SteamRemoteStorage() {
     void* real = o_SteamRemoteStorage ? o_SteamRemoteStorage() : nullptr;
     if (!real) return nullptr;
+    SessionWait();
     if (g_modMode && !g_modRedirect) { BackupRealSaveOnce(real); return real; }   // real save, as without the mod
     if (!g_proxy.vtbl) { InitProxy(real); Log(L"SteamRemoteStorage() -> sandbox proxy (real interface %p never called)", real); }
     return &g_proxy;
@@ -3196,17 +3389,28 @@ void HandleJoinRequested(const BYTE* p) {
     MmSlot<JoinLobby_t>(14)(g_mm, lobby);
     Log(L"LOBBY invite accepted while the game was running: joining, but you are in your own world. For the host's world, quit the game and accept the invite again.");
 }
+// P2PSessionRequest_t (1202): someone sends us P2P packets. A host accepts the first player who connects with the
+// room code (no lobby needed); later strangers are ignored.
+void HandleP2PRequest(const BYTE* p) {
+    unsigned long long who = 0;
+    memcpy(&who, p, 8);
+    if (IsJoiner() || g_soloOnly || (who >> 32) != 0x01100001ull || who == g_steamSelf) return;
+    if (!g_steamPeer) { g_steamPeer = who; Log(L"ROOM friend %llu connected; they are the only peer", who); }
+    if (who == g_steamPeer) SafeSteamAccept();
+    else Log(L"ROOM another player (%llu) tried to connect; ignored", who);
+}
 void CbRun(CallbackBase* self, void* param) {
     if (!param) return;
     switch (self->id) {
+        case 1202: HandleP2PRequest((const BYTE*)param); break;
         case 504: HandleLobbyEnter((const BYTE*)param); break;
         case 506: HandleLobbyChat((const BYTE*)param); break;
         case 333: HandleJoinRequested((const BYTE*)param); break;
     }
 }
-int CbSize(CallbackBase* self) { return self->id == 504 ? 24 : self->id == 506 ? 32 : 16; }
+int CbSize(CallbackBase* self) { return self->id == 504 ? 24 : self->id == 506 ? 32 : self->id == 1202 ? 8 : 16; }
 void* g_cbVt[3] = {(void*)&CbRun, (void*)&CbRun, (void*)&CbSize};
-CallbackBase g_cbs[3] = {{g_cbVt, 0, 504}, {g_cbVt, 0, 506}, {g_cbVt, 0, 333}};
+CallbackBase g_cbs[4] = {{g_cbVt, 0, 504}, {g_cbVt, 0, 506}, {g_cbVt, 0, 333}, {g_cbVt, 0, 1202}};
 
 bool SafeLobbySetup() {
     __try {
@@ -3314,15 +3518,25 @@ bool SaveGuestHandle(const BYTE* m, int n) {
 // pumping Steam callbacks meanwhile (the game thread is waiting here). Gives up after 120 s.
 bool WaitForHostSave() {
     static bool tried = false;
-    if (!g_joinLobby || tried) return g_saveDone;
+    if (!IsJoiner() || tried) return g_saveDone;
     tried = true;
-    if (!EnsureLobbySystem()) return false;
-    if (!g_lobbyJoinSent) { g_lobbyJoinSent = true; MmSlot<JoinLobby_t>(14)(g_mm, g_joinLobby); Log(L"LOBBY joining lobby %llu from the invite", g_joinLobby); }
+    if (g_joinRoom) {   // room code: straight to the host over P2P, no lobby
+        if (!g_steamNet) SteamOpen();
+        if (!g_steamNet) { SessionDone(false, L"Steam networking is not available, so co-op is off. The game continues with a copy of your own save."); return false; }
+        g_steamPeer = g_joinRoom;
+        HMODULE sa = GetModuleHandleW(L"steam_api64.dll");
+        if (!g_runCallbacks && sa) g_runCallbacks = (RunCbs_t)GetProcAddress(sa, "SteamAPI_RunCallbacks");
+        Log(L"ROOM connecting to host %llu over Steam P2P", g_joinRoom);
+    } else {
+        if (!EnsureLobbySystem()) return false;
+        if (!g_lobbyJoinSent) { g_lobbyJoinSent = true; MmSlot<JoinLobby_t>(14)(g_mm, g_joinLobby); Log(L"LOBBY joining lobby %llu from the invite", g_joinLobby); }
+    }
     ULONGLONG start = GetTickCount64(), nextReq = 0, nextAccept = 0;
     BYTE buf[4 + 4 + 2 + 1024 + 16];
+    bool said = false;
     while (GetTickCount64() - start < 120000) {
-        g_runCallbacks();
-        if (!g_lobbyJoinSent && LobbyRetryDue()) { g_lobbyJoinSent = true; MmSlot<JoinLobby_t>(14)(g_mm, g_joinLobby); Log(L"LOBBY joining lobby %llu again", g_joinLobby); }
+        if (g_runCallbacks) g_runCallbacks();
+        if (g_joinLobby && !g_lobbyJoinSent && LobbyRetryDue()) { g_lobbyJoinSent = true; MmSlot<JoinLobby_t>(14)(g_mm, g_joinLobby); Log(L"LOBBY joining lobby %llu again", g_joinLobby); }
         if (g_steamPeer) {
             ULONGLONG now = GetTickCount64();
             if (now >= nextAccept) { nextAccept = now + 1000; SafeSteamAccept(); }
@@ -3330,26 +3544,28 @@ bool WaitForHostSave() {
             for (int i = 0; i < 256; ++i) {
                 int n = SafeSteamRecvOn(buf, sizeof(buf), kSaveChannel);
                 if (n <= 0) break;
-                if (SaveGuestHandle(buf, n)) return true;
+                if (g_saveHaveHdr && !said) { said = true; SessionStatus(L"Connected. Receiving the host's save..."); }
+                if (SaveGuestHandle(buf, n)) { SessionDone(true, nullptr); return true; }
             }
         }
         Sleep(20);
     }
     Log(L"SAVE no save from the host within 120 s; playing a copy of your own save instead");
+    SessionDone(false, L"No answer from the host within 2 minutes. Check the room code and that the host is in the world, then restart the game. For now you play a copy of your own save (your real save is not changed).");
     return false;
 }
 
 // Mod mode, every server frame: lobby upkeep, the host's save sending, and the second Talion once the friend's
 // first packet arrived (solo play with the mod installed stays unchanged).
 void LobbyTick() {
-    if (!g_modMode || !EnsureLobbySystem()) return;
-    if (!g_joinLobby && !g_lobbyCreateSent && LobbyRetryDue()) {
+    if (!g_modMode || g_soloOnly || !EnsureLobbySystem()) return;
+    if (!IsJoiner() && !g_lobbyCreateSent && LobbyRetryDue()) {
         g_lobbyCreateSent = true;
         MmSlot<CreateLobby_t>(13)(g_mm, 1 /* friends only */, 2);
         Log(L"LOBBY creating a friends-only lobby");
     }
     if (g_joinLobby && !g_lobbyJoinSent && LobbyRetryDue()) { g_lobbyJoinSent = true; MmSlot<JoinLobby_t>(14)(g_mm, g_joinLobby); Log(L"LOBBY joining lobby %llu", g_joinLobby); }
-    if (!g_joinLobby && g_steamPeer) SaveHostPoll();
+    if (!IsJoiner() && g_steamPeer) SaveHostPoll();
 }
 
 // ---------------------------------------------------------------- attack messages (playnet=1)
@@ -3683,7 +3899,7 @@ void NetTick() {
     // invited player's game loads the host's save at its save point; on the first host position it moves its own
     // Talion 1.5 m beside the host (same height) with the Teleport console command's native 3f1050(player, xf), if it
     // is more than 10 m away. Once per session.
-    if (g_joinLobby && g_netHave && havePlayer && !g_joinPlaced && now - g_netLastRecv < 500) {
+    if (IsJoiner() && g_netHave && havePlayer && !g_joinPlaced && now - g_netLastRecv < 500) {
         g_joinPlaced = true;
         float dx = g_netLast.pos[0] - pxf[0], dy = g_netLast.pos[1] - pxf[1], dz = g_netLast.pos[2] - pxf[2];
         float d = sqrtf(dx * dx + dy * dy + dz * dz);
@@ -6099,6 +6315,8 @@ void Startup(HMODULE self) {
             if (GetEnvironmentVariableW(L"LOCALAPPDATA", env, (DWORD)_countof(env))) g_protected.push_back(Normalize(std::wstring(env) + L"\\WB Games"));
         } else if (g_modRedirect) {
             g_protected.push_back(Normalize(steam + L"\\userdata"));   // invited: the real save must stay as it is
+        } else {
+            g_userdataLate = Normalize(steam + L"\\userdata");   // protected if this game joins with a room code
         }
     }
     for (auto& p : g_protected) {
@@ -6130,6 +6348,13 @@ void Startup(HMODULE self) {
             Log(L"profile %s: single-instance mutex will be renamed", g_profile.c_str());
         }
         Log(L"import patches installed; exe build verified");
+        // Session window: a game Steam did not start from an invite asks how to play before it reads its save.
+        if (g_modMode && !g_joinLobby && Ini(ini, L"session_ui") == L"1") {
+            g_sessionEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            HANDLE th = g_sessionEvt ? CreateThread(nullptr, 0, SessionThread, self, 0, nullptr) : nullptr;
+            if (th) { CloseHandle(th); g_sessionUi = true; Log(L"SESSION window shown: the game waits until the player chooses Play alone, Host or Join"); }
+            else Log(L"SESSION window could not be created; the game starts as before (Steam invites)");
+        }
         g_exeBase = (ULONG_PTR)exe;
         if (Ini(ini, L"crashlog") == L"1") {
             AddVectoredExceptionHandler(1, &CrashLogHandler);
@@ -6230,7 +6455,7 @@ void Startup(HMODULE self) {
             if (Ini(ini, L"npcprobe") == L"1") { g_npcProbe = true; Log(L"NPCPROBE on (CHANGES the game): records NPC types, hides one NPC for 30 s, spawns one NPC"); }
             {
                 std::wstring role = Ini(ini, L"npcsync");
-                if (role == L"auto") role = g_joinLobby ? L"join" : L"host";
+                if (role == L"auto") { g_npcAuto = true; role = g_joinLobby ? L"join" : L"host"; }   // a room join switches it later
                 if (role == L"host") g_npcRole = kNpcRoleHost;
                 else if (role == L"join") { g_npcRole = kNpcRoleJoin; g_npcNoSpawn = true; }
                 if (g_npcRole) {
@@ -6390,6 +6615,24 @@ EXPORT_C int SomGuardTest_SaveXfer(int op, const void* msg, int n) {
     if (op == 1) return SaveGuestHandle((const BYTE*)msg, n) ? 1 : 0;
     g_saveOut.clear(); g_saveIn.clear(); g_saveOutOff = 0; g_saveSending = g_saveHaveHdr = g_saveDone = false;
     return 1;
+}
+// Room codes and the session choice. op 0: encode account a -> writes 9 wchar to p, returns 1. op 1: decode the
+// string p -> account (0 if invalid). op 2: HandleP2PRequest from SteamID a with fake networking p -> the peer.
+// op 3: SessionChoose(b, a) -> 1. op 4: is path p (normalized) protected now? op 5: reset; b = own SteamID.
+// op 6: set the protected-later userdata path to p.
+EXPORT_C unsigned long long SomGuardTest_Room(int op, void* p, unsigned long long a, unsigned long long b) {
+    if (!g_testMode) return 0;
+    switch (op) {
+    case 0: RoomEncode((unsigned)a, (wchar_t*)p); return 1;
+    case 1: { unsigned id = 0; return RoomDecode((const wchar_t*)p, &id) ? id : 0; }
+    case 2: g_steamNet = p; { BYTE m[8]; memcpy(m, &a, 8); HandleP2PRequest(m); } return g_steamPeer;
+    case 3: if (!g_sessionEvt) g_sessionEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr); SessionChoose((LONG)b, a); return 1;
+    case 4: return ProtectedHit(Normalize((const wchar_t*)p)) ? 1 : 0;
+    case 5: g_steamPeer = 0; g_steamSelf = b; g_joinRoom = 0; g_joinLobby = 0; g_soloOnly = g_hostRoom = false; g_modRedirect = false;
+            g_sessionChoice = kSessPending; if (g_sessionEvt) ResetEvent(g_sessionEvt); return 1;
+    case 6: g_userdataLate = Normalize((const wchar_t*)p); return 1;
+    }
+    return 0;
 }
 // Lobby handlers against a fake ISteamMatchmaking: op 0 = set mm, self, joinLobby; 1 = LobbyEnter_t;
 // 2 = LobbyChatUpdate_t; 3 = read the peer.

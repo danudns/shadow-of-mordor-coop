@@ -42,17 +42,17 @@ Install
   The window stays open and tells you what happened.
   It finds the game, checks the build, keeps the original bink2w64.dll as bink2w64_.dll and adds the mod.
 
-Play together
-  Host:   start Shadow of Mordor from Steam and load your game. Then Shift+Tab (Steam overlay) >
-          Friends > right-click your friend > Invite to game.
-  Friend: CLOSE Shadow of Mordor first, then accept the invite in Steam (chat window > Join).
-          Steam starts the game; it waits for the host's save (up to 2 minutes), then load the game
-          with Continue. Once in the world, the friend's Talion is moved next to the host (if it is
-          more than 10 m away) and each sees the other.
-  Every 5 seconds both games compare what they show (both Talions and the enemies) and write the
-  differences to the log, so a session can be checked afterwards: please send both logs.
-  If the friend accepts while their game is already running, they join but stay in their own world:
-  quit and accept again.
+Play together (room code)
+  When the game starts, a small "Shadow of Mordor co-op" window asks how to play.
+  Host:   choose "Host a game". The window shows your room code (like ABC-1234) and copies it.
+          Click Continue and load into the world. Then send the code to your friend (Discord, Steam chat...).
+  Friend: start the game normally, type the code and choose "Join with room code".
+          The game waits for the host's save (up to 2 minutes), then load with Continue.
+          Your Talion is moved next to the host once you are in the world.
+  Alone:  "Play alone" plays as without co-op (nobody can join this time).
+  The host must already be in the world when the friend joins.
+  Steam invites still work too: if Steam starts the game from an invite, the window is skipped.
+  Every 5 seconds both games compare what they show and write the differences to the log: please send both logs.
 
 Uninstall
   Double-click <game>\x64\somcoop\Uninstall.cmd, or use Steam > Properties > Installed Files > Verify integrity.

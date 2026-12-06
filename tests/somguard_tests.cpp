@@ -1100,6 +1100,55 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         if (log.find("hosting its own lobby") == std::string::npos || log.find("already linked") == std::string::npos) return 323;
         return log.find("LOBBY joining failed (response 5, attempt 1); trying again in 3 s") != std::string::npos ? 0 : 317;
     }
+    if (name == L"room") {
+        auto rm = (unsigned long long (*)(int, void*, unsigned long long, unsigned long long))GetProcAddress(g, "SomGuardTest_Room");
+        if (!rm) return 720;
+        // codes: round trip, forgiving typing, typos caught by the check bits
+        unsigned ids[] = {1u, 1399027869u, 0xFFFFFFFFu, 5350417u, 67363637u};
+        for (unsigned id : ids) {
+            wchar_t c[9] = {};
+            rm(0, c, id, 0);
+            if (c[3] != L'-' || wcslen(c) != 8 || rm(1, c, 0, 0) != id) return 721;
+            wchar_t low[16]; swprintf_s(low, L" %c%c%c %c%c%c%c ", c[0] | 0x20, c[1] | 0x20, c[2] | 0x20, c[4] | 0x20, c[5] | 0x20, c[6] | 0x20, c[7] | 0x20);
+            if (rm(1, low, 0, 0) != id) return 722;                                       // lower case, spaces, no dash
+        }
+        int caught = 0, total = 0;
+        for (unsigned id = 1000; id < 1200; ++id) {
+            wchar_t c[9] = {};
+            rm(0, c, id, 0);
+            for (int k = 0; k < 8; ++k) {
+                if (k == 3) continue;
+                wchar_t t[9]; memcpy(t, c, sizeof(t));
+                t[k] = t[k] == L'Z' ? L'Y' : (t[k] == L'9' ? L'A' : (wchar_t)(t[k] + 1));
+                if (t[k] == L'I' || t[k] == L'L' || t[k] == L'O' || t[k] == L'U') t[k] = (wchar_t)(t[k] + 1);
+                ++total; if (rm(1, t, 0, 0) != id) ++caught;                             // a changed character never gives the same id
+            }
+        }
+        if (caught != total) return 723;
+        const wchar_t* bad[] = {L"", L"ABC", L"ABC-12345", L"ABC-12U4", L"!!!-!!!!", L"000-0000"};
+        for (auto b : bad) if (rm(1, (void*)b, 0, 0) != 0) return 724;
+        // host: the first player who connects is the peer; strangers and our own id are ignored
+        static void* vt[8] = {}; static void* net[1] = {vt}; static int accepts = 0; static unsigned long long acceptedId = 0;
+        vt[3] = (void*)+[](void*, unsigned long long id) -> bool { ++accepts; acceptedId = id; return true; };
+        const unsigned long long self = 76561198000000010ull, fr = 76561198000000020ull, other = 76561198000000030ull;
+        rm(5, nullptr, 0, self);
+        if (rm(2, net, self, 0) != 0 || accepts != 0) return 725;
+        if (rm(2, net, 12345, 0) != 0) return 726;                                        // not an individual SteamID
+        if (rm(2, net, fr, 0) != fr || accepts != 1 || acceptedId != fr) return 727;
+        if (rm(2, net, other, 0) != fr || accepts != 1) return 728;                       // a second player: ignored
+        // play alone: nobody is accepted
+        rm(5, nullptr, 0, self); rm(3, nullptr, 0, 1);
+        if (rm(2, net, fr, 0) != 0) return 729;
+        // join: Steam userdata becomes protected (the real save is never written); not before
+        rm(5, nullptr, 0, self);
+        rm(6, (void*)L"C:\\SteamTest\\userdata", 0, 0);
+        if (rm(4, (void*)L"C:\\SteamTest\\userdata\\1\\241930\\remote\\GameData.sav", 0, 0) != 0) return 730;
+        rm(3, nullptr, fr, 3);
+        if (rm(4, (void*)L"C:\\SteamTest\\userdata\\1\\241930\\remote\\GameData.sav", 0, 0) != 1) return 731;
+        if (rm(2, net, fr, 0) != 0) return 732;                                           // a joiner never takes a peer this way
+        std::string log = ReadShared(P(L"sandbox\\somguard.log"));
+        return log.find("SESSION window: JOIN with a room code") != std::string::npos && log.find("ROOM friend 76561198000000020 connected") != std::string::npos ? 0 : 733;
+    }
     if (name == L"steam_net") {
         auto sn = (long (*)(int, void*, unsigned long long, int))GetProcAddress(g, "SomGuardTest_SteamNet");
         if (!sn) return 280;
@@ -1613,6 +1662,7 @@ int wmain(int argc, wchar_t** argv) {
         {L"steam_net", 0, [] { return true; }, false},
         {L"save_xfer", 0, [] { return true; }, false},
         {L"lobby", 0, [] { return true; }, false},
+        {L"room", 0, [] { return true; }, false},
         {L"layer_log", 0, [] { return true; }, false},
         {L"anim_mirror", 0, [] { return true; }, false},
         {L"play_log", 0, [] { return true; }, false},
