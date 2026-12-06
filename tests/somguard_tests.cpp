@@ -1146,7 +1146,12 @@ static int Child(const std::wstring& name, const std::wstring& dll) {
         rm(3, nullptr, fr, 3);
         if (rm(4, (void*)L"C:\\SteamTest\\userdata\\1\\241930\\remote\\GameData.sav", 0, 0) != 1) return 731;
         if (rm(2, net, fr, 0) != 0) return 732;                                           // a joiner never takes a peer this way
+        // a game that joined with a code ignores a Steam invite (it would leave the room session)
+        auto lb = (unsigned long long (*)(int, void*, unsigned long long, unsigned long long))GetProcAddress(g, "SomGuardTest_Lobby");
+        unsigned long long inviteLobby = 109775241000000009ull; unsigned char req[16] = {}; memcpy(req, &inviteLobby, 8);
+        if (!lb || lb(4, req, 0, 0) != 0) return 734;
         std::string log = ReadShared(P(L"sandbox\\somguard.log"));
+        if (log.find("joined with a room code; ignored") == std::string::npos) return 735;
         return log.find("SESSION window: JOIN with a room code") != std::string::npos && log.find("ROOM friend 76561198000000020 connected") != std::string::npos ? 0 : 733;
     }
     if (name == L"steam_net") {

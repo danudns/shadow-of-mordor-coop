@@ -3386,6 +3386,7 @@ void HandleJoinRequested(const BYTE* p) {
         return;
     }
     if (g_lobbyJoinSent) return;
+    if (g_joinRoom || g_soloOnly) { Log(L"LOBBY an invite to lobby %llu arrived, but this game %s; ignored", lobby, g_joinRoom ? L"joined with a room code" : L"plays alone"); return; }
     // 2026-12-05 session: the friend's game had been started without the invite, so it was hosting its own lobby,
     // and the invite accepted afterwards was dropped here WITHOUT A LOG LINE (both games played alone). Now: leave
     // our own lobby (if nobody is in it with us) and join the host's.
@@ -6277,7 +6278,7 @@ void Startup(HMODULE self) {
         std::wstring d = DllDir(self);
         g_allowedRoot = Normalize(d.substr(0, d.find_last_of(L'\\')));
         Log(L"mod mode: install %s, session %s%s", g_allowedRoot.c_str(), g_sandbox.c_str(),
-        g_joinLobby ? L", invited (lobby from the command line)" : L"; NOT started by an invite (no +connect_lobby): this game hosts");
+        g_joinLobby ? L", invited (lobby from the command line)" : L"; not started by an invite (no +connect_lobby)");
     }
     g_sandboxNorm = Normalize(g_sandbox);
     if (g_allowedRoot.size() < 4) Fatal(kExitConfig, L"allowed_root missing");
