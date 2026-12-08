@@ -65,7 +65,8 @@ Copy-Item (Join-Path $kit 'README.txt') (Join-Path $x64 'somcoop\README.txt') -F
 
 Say ''
 Say 'Installed. Start Shadow of Mordor from Steam as usual.'
-Say 'Hosting: load your game, then Shift+Tab > Friends > right-click your friend > Invite to game.'
-Say 'Joining: have the game CLOSED, then accept the invite in Steam; the game starts with the host''s world.'
+Say 'A co-op window opens when the game starts.'
+Say 'Hosting: choose Host a game (your room code is copied), load into the world, send the code to your friend.'
+Say 'Joining: start the game, type the host''s room code and press Enter. (Steam invites also work: game CLOSED, then accept.)'
 Say "Uninstall: double-click $x64\somcoop\Uninstall.cmd"
 if (-not $NoPause) { Read-Host 'Press Enter to close' }

@@ -25,6 +25,20 @@ exception that is caught, logged, and switches the feature off for the session i
   attempt to write the real save stops the game.
 - The `Documents` settings (language, graphics) are never redirected or touched.
 
+## Session window and room codes
+
+A game that Steam did not start from an invite shows a small window before it reads its save (`session_ui=1`); the
+game's thread waits in the first `SteamRemoteStorage()` call until a choice is made:
+
+- **Play alone**: no lobby, nobody is accepted.
+- **Host a game**: the room code is the host's Steam account id (from the registry key Steam writes while it runs)
+  plus 3 check bits, 7 characters of Crockford base32 shown as `ABC-1234`. Every single-character typo is caught.
+- **Join with room code**: the code gives the host's SteamID64; the joining game redirects its cloud save like an
+  invited one (and protects Steam `userdata` from then on), asks for the save on channel 8 straight away and waits up
+  to 2 minutes. The host accepts the first player who connects (`P2PSessionRequest_t`, callback 1202).
+
+No Steam lobby is involved, so this also works where Steam's lobby service does not answer for an account.
+
 ## Steam link
 
 `ISteamMatchmaking009` lobby (friends-only, 2 players): the host creates it and invites through the overlay; the
@@ -36,7 +50,7 @@ are accepted:
 |---|---|
 | 7 (unreliable) | positions and animation inputs (`SOMD`, 30/s), enemy snapshots (`SNPC`, 10/s) |
 | 8 (reliable) | host save transfer (`SVRQ`, `SVHD`, `SVCK`) |
-| 9 (reliable) | attacks, sword, graph switches, animation clips, enemy types / animations / kills, session checks |
+| 9 (reliable) | attacks, sword, graph switches, animation clips, graph inputs, hits, enemy types / animations / clips / kills, session and mode checks |
 
 Every message kind carries a sequence number; after 2 s without a position packet any number is accepted again
 (a restarted partner counts from 1).
@@ -55,6 +69,10 @@ Every message kind carries a sequence number; after 2 s without a position packe
 | `SNAN` | 132 | a named animation of one of the host's enemies (idle loops, guard stances…) |
 | `SKIL` | 12 | the friend killed the puppet of host enemy *id* |
 | `SCHK` | 40 + 16/NPC | session check: own position, where the partner is shown, up to 30 enemies |
+| `SDMG` | 80 | a hit: host enemy id, kind (player hit / enemy hit on the friend), attack record category and name, sweep flags |
+| `SINP` | 12 + 8/input | changed animation-graph inputs of the sender's Talion (hash, value), up to 64 per message |
+| `SNAS` | 64 | an animation clip one of the host's enemies played (by name) |
+| `SMOD` | 36 | the 7 active animation-graph nodes of the sender's Talion (mode check, logging only) |
 
 ## The second Talion
 
@@ -75,6 +93,14 @@ Every message kind carries a sequence number; after 2 s without a position packe
   replayed for the partner after checking its asset (`+0x60`) still names that clip.
 - **Sword**: weapon component `player+0x910`, sheathed flag per item; applied with `7bdc70`.
 
+- **Clips by name**: a clip the partner played is built the way the game does it for the sheathe
+  (`791d90(action, component, name)`, then `79f9b0(component, action, 1, 0)`, then the action's reference-counted part
+  at `+0x50` is released); `7864a0` first checks the graph has a clip of that name.
+- **All graph inputs** (`inputnet=1`): every input of the sender's Talion that changed (the table at
+  `component+0x3258`, entries sorted by name hash) goes out at most 20 times a second, all non-zero ones every 3 s;
+  movement inputs (already in `SOMD`) and camera / combat-target inputs are not sent.
+- `tag_skip=Stealth,Daggers`: switches not set on the second Talion (see below).
+
 ## Enemies
 
 - **NPC table** (`aae540` registers): `exe+19835C0`, capacity `*(u32*)(exe+1984C40)`, 0x30-byte entries
@@ -94,15 +120,62 @@ Every message kind carries a sequence number; after 2 s without a position packe
   record vt `exe+13BB4E8`, amount `*(exe+1462B70)`, type `7a94f0("Explode")`) and delivers it to the NPC with
   `4b7790`.
 
+- **Range**: enemies within 60 m of either player, the 40 nearest; one already streamed stays until 75 m and keeps its
+  place; a puppet is removed 4 s after its last update.
+- **Clips**: every clip a streamed enemy's component plays on the host (the `79f9b0` hook, name at `component+0x448`)
+  is sent once per 250 ms per enemy and name and played on its puppet by name.
+
+## Hits (shared fighting)
+
+The attack sweep `c73a60` is hooked (20-byte entry: four register spills). It is
+`c73a60(attacker engine object, target character, position, attack record, weapon value, u8, u8, u8)`; a static
+reading had attacker and target the other way round, which a lab run corrected.
+
+- **Players hit enemies**: when this player's Talion hits a shared enemy, `SDMG` goes to the partner, who replays the
+  hit through the sweep on their copy of that enemy with the second Talion as attacker, so the target turns on the
+  right Talion and the game decides staggers, health and deaths. Replays are never sent back.
+- **Not replayed**: executions, grabs, stealth kills and other paired kills (a player stealth kill on the other side
+  started the game's kill camera). The death still arrives through the dead flag / `SKIL`.
+- **Attack records** are 0x30-byte entries of category tables (`+0x28` count, `+0x38` entries sorted by the name's
+  hash, name at `+0x20`; globals near `exe+18F8000`). The sender sends the category it found its record in; the
+  receiver looks the name up in its own table.
+- **Enemies hit the friend** (host): a streamed enemy's hit on the second Talion is not applied there; it goes to the
+  friend, whose game replays it on their own Talion with that enemy's puppet as attacker.
+- **Orcs notice the friend** (`aiseen=1`, host): players are perceived through two AI presence stimuli that the player
+  registers in `bd6f30` (`CPlayerObj` vt+0x310) only when its state byte `+0xD00` is 2 (in the world). The second
+  Talion never entered the world (state 1); every 2 s the host sets his state to 2 and calls vt+0x310.
+
+## Quitting
+
+The game's exit-time static destructors (run by the C runtime's `doexit`, `exe+F0FDA8`) hit a reference-count assert
+(`exe+D59E56`) when the second Talion's controller exists. With `quitclean=1`, a full exit with the controller in place
+goes straight to `ExitProcess` with the game's exit code (the game has saved long before).
+
 ## Session check
 
 Every 5 s each side sends `SCHK`; the receiver logs one `SESSIONCHECK` line: how far off it shows the partner, how
 far off the partner shows it, and for enemies the number matched, average and largest distance, and enemies that
 exist on only one side (with a line each for any more than 3 m apart).
 
+A mode check (`SMOD` / `MODECHECK` lines) compares the partner's active animation-graph nodes with the second
+Talion's. It showed that the second Talion stays in a pre-world node (`D1AE0651`) while a real player's graph goes
+`D1AE0651` → `Teleport` → `C600ECE7` when the world loads.
+
+## What did not work
+
+- **One shared world**: the engine runs a server (simulation) and a client (drawing) in one process. The client
+  objects (`CCharacterProxy`…) read their server objects' memory directly, and the in-process message queues carry
+  events, not world state; even the animation runs on the server object. A second game attached as a "remote client"
+  would see no world, so the co-op stays two synced worlds.
+- **Second Talion through the Teleport node** (`second_enter=1`, off): teleporting him in place (`3f1050`) and
+  activating the `Teleport` node both ran without error, but his graph stayed in the pre-world node.
+- **Orc inputs at animation time** (`npc_inputs_hook=1`, off): setting the puppets' movement inputs right before
+  their animation update (hook on `7a0940`) showed their own AI changed them about 1 frame in 5, but the orcs still
+  slid: their locomotion follows the AI's path, not these inputs.
+
 ## Testing
 
-- `tests/somguard_tests.cpp`: 70 offline tests against fakes of the game's data and functions (protection, saves,
+- `tests/somguard_tests.cpp`: 75 offline tests against fakes of the game's data and functions (protection, saves,
   hooks, every message parser, the enemy table, puppets, smoothing, retries…), plus a negative control build.
 - Lab: a second copy of the game with its own sandbox and swapped ports runs next to the first on one PC
   (loopback UDP instead of Steam), so both sides can be tested alone.
